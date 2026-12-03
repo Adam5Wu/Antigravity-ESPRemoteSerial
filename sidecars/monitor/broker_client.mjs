@@ -11,7 +11,7 @@
  */
 
 import { execFile, spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import net from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -316,7 +316,7 @@ export function sendCtrlRequest(ctrlHost, ctrlPort, payload, timeoutMs = 5000) {
   });
 }
 
-async function queryWin32ProcessStartFileTimeUtc(pid) {
+async function probeWin32ProcessStartFileTimeUtc(pid) {
   const { pythonExe } = resolveBrokerPaths({ probePython: true });
   // Stdlib-only Win32 GetProcessTimes probe (does NOT import serial_monitor.py or pyserial)
   const pyCode = [
@@ -351,12 +351,12 @@ async function queryWin32ProcessStartFileTimeUtc(pid) {
       { windowsHide: true, timeout: 3000, env: buildCliChildEnv() },
       (err, stdout) => {
         if (err) res(null);
-        else res(String(stdout || '').trim());
+        else res({ ok: true, startFileTimeUtc: String(stdout || '').trim() || null });
       }
     );
   });
   if (pyRes !== null) {
-    return pyRes || null;
+    return pyRes;
   }
 
   // Fallback to PowerShell .NET Process.StartTime.ToFileTimeUtc() when pythonExe fails to spawn
@@ -367,38 +367,107 @@ async function queryWin32ProcessStartFileTimeUtc(pid) {
       ['-NoProfile', '-NonInteractive', '-Command', psScript],
       { windowsHide: true, timeout: 4000 },
       (err, stdout) => {
-        if (err) res(null);
-        else res(String(stdout || '').trim() || null);
+        if (err) res({ ok: false, startFileTimeUtc: null });
+        else res({ ok: true, startFileTimeUtc: String(stdout || '').trim() || null });
       }
     );
   });
   return psRes;
 }
 
-async function checkBrokerProcessAlive(raw) {
-  const pid = Number(raw?.pid);
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+async function queryWin32ProcessStartFileTimeUtc(pid) {
+  const res = await probeWin32ProcessStartFileTimeUtc(pid);
+  return res.startFileTimeUtc;
+}
+
+const RAM_LOCK_FILE_RE = /[\\/]plugins[\\/]serial-monitor[\\/]\.locks[\\/]\d+-\d+\.json$/i;
+
+function normalizeStartFt(val) {
+  return val !== undefined && val !== null ? String(val).trim() : '';
+}
+
+async function probeBrokerProcessAlive(raw) {
+  const pid = raw?.pid;
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) {
+    return { alive: false, verifiedDead: true };
+  }
   try {
     process.kill(pid, 0);
   } catch (err) {
-    if (err?.code === 'ESRCH') return false;
+    if (err?.code === 'ESRCH') {
+      return { alive: false, verifiedDead: true };
+    }
   }
   if (process.platform !== 'win32') {
-    return true;
+    return { alive: true, verifiedDead: false };
   }
-  const expectedFt = raw?.startFileTimeUtc ? String(raw.startFileTimeUtc).trim() : '';
+  const expectedFt =
+    typeof raw?.startFileTimeUtc === 'string' || typeof raw?.startFileTimeUtc === 'number'
+      ? String(raw.startFileTimeUtc).trim()
+      : '';
   if (!expectedFt) {
-    return false;
+    return { alive: false, verifiedDead: true };
   }
-  const actualFt = await queryWin32ProcessStartFileTimeUtc(pid);
-  return Boolean(actualFt) && actualFt === expectedFt;
+  const probe = await probeWin32ProcessStartFileTimeUtc(pid);
+  if (!probe.ok) {
+    return { alive: false, verifiedDead: false };
+  }
+  if (probe.startFileTimeUtc === expectedFt) {
+    return { alive: true, verifiedDead: false };
+  }
+  return { alive: false, verifiedDead: true };
+}
+
+function cleanupStaleBrokerFile(fpath, raw) {
+  try {
+    const cur = JSON.parse(readFileSync(fpath, 'utf-8').replace(/^\uFEFF/, ''));
+    if (
+      cur &&
+      typeof cur === 'object' &&
+      !Array.isArray(cur) &&
+      (cur.pid !== raw.pid || normalizeStartFt(cur.startFileTimeUtc) !== normalizeStartFt(raw.startFileTimeUtc))
+    ) {
+      return;
+    }
+  } catch {
+    return;
+  }
+
+  try {
+    unlinkSync(fpath);
+  } catch {
+    return;
+  }
+
+  const ramLock = raw?.ram_lock_file;
+  if (typeof ramLock === 'string' && RAM_LOCK_FILE_RE.test(ramLock) && existsSync(ramLock)) {
+    try {
+      const lockRaw = JSON.parse(readFileSync(ramLock, 'utf-8').replace(/^\uFEFF/, ''));
+      if (
+        lockRaw &&
+        typeof lockRaw === 'object' &&
+        (lockRaw.pid !== raw.pid ||
+          normalizeStartFt(lockRaw.startFileTimeUtc) !== normalizeStartFt(raw.startFileTimeUtc))
+      ) {
+        return;
+      }
+    } catch {
+      return;
+    }
+    try {
+      unlinkSync(ramLock);
+    } catch {
+      // ignore
+    }
+  }
 }
 
 /**
  * Scan `<DATA_DIR>/runtime/mon_*.json` and ping all active brokers in parallel.
  * Live brokers that fail `ping` are preserved as `state: 'unresponsive'`.
+ * Verified-dead brokers' stale `mon_*.json` (and matching `ram_lock_file`) are safely cleaned up.
  */
-export async function listActiveBrokers() {
+export async function listActiveBrokers({ cleanupStale = true } = {}) {
   const { runtimeDir } = resolveBrokerPaths();
   if (!existsSync(runtimeDir)) return [];
 
@@ -411,34 +480,50 @@ export async function listActiveBrokers() {
 
   const probes = entries.map(async (name) => {
     const fpath = join(runtimeDir, name);
+    let raw;
     try {
-      const raw = JSON.parse(readFileSync(fpath, 'utf-8'));
-      if (!raw?.ctrl_host || !raw?.ctrl_port) return null;
-      try {
-        const resp = await sendCtrlRequest(raw.ctrl_host, Number(raw.ctrl_port), { cmd: 'ping' }, 350);
-        if (resp?.ok) {
-          return {
-            ...raw,
-            ...resp,
-            unresponsive: false,
-            state_file: fpath,
-          };
-        }
-      } catch {
-        // Ping failed/timed out; fall through to liveness verification
-      }
-      if (await checkBrokerProcessAlive(raw)) {
-        return {
-          ...raw,
-          state: 'unresponsive',
-          unresponsive: true,
-          state_file: fpath,
-        };
-      }
-      return null;
+      raw = JSON.parse(readFileSync(fpath, 'utf-8').replace(/^\uFEFF/, ''));
     } catch {
       return null;
     }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return null;
+    }
+    if (!raw.ctrl_host || !raw.ctrl_port) {
+      if (cleanupStale) {
+        const status = await probeBrokerProcessAlive(raw);
+        if (status.verifiedDead) {
+          cleanupStaleBrokerFile(fpath, raw);
+        }
+      }
+      return null;
+    }
+    try {
+      const resp = await sendCtrlRequest(raw.ctrl_host, Number(raw.ctrl_port), { cmd: 'ping' }, 350);
+      if (resp?.ok) {
+        return {
+          ...raw,
+          ...resp,
+          unresponsive: false,
+          state_file: fpath,
+        };
+      }
+    } catch {
+      // Ping failed/timed out; fall through to liveness verification
+    }
+    const status = await probeBrokerProcessAlive(raw);
+    if (status.alive) {
+      return {
+        ...raw,
+        state: 'unresponsive',
+        unresponsive: true,
+        state_file: fpath,
+      };
+    }
+    if (cleanupStale && status.verifiedDead) {
+      cleanupStaleBrokerFile(fpath, raw);
+    }
+    return null;
   });
 
   const results = await Promise.all(probes);

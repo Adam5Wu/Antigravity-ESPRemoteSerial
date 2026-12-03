@@ -20,7 +20,7 @@ import {
   resolveDataDir,
   resolveRuntimeDir,
 } from '../sidecars/monitor/broker_client.mjs';
-import { buildMergedTargets, streamManager as mainStreamManager } from '../sidecars/monitor/main.mjs';
+import { buildMergedTargets, renderIndexHtml, startSidecar, streamManager as mainStreamManager } from '../sidecars/monitor/main.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..');
@@ -780,5 +780,207 @@ test('app.js recovers from stopped state on refreshTargets when external streami
     assert.equal(getEl('telemetry-label').textContent, '0w · 0 B · Disk');
   } finally {
     for (const t of timers) clearTimeout(t);
+  }
+});
+
+test('startSidecar serves /, /styles.css, /app.js with Cache-Control: no-store and ?v= cache-busting', async () => {
+  const { root, appData } = createTempEnv();
+  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  let handle = null;
+
+  try {
+    process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
+    delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+
+    handle = await startSidecar({ webPort: 0, uiToken: 'test-tok' });
+    assert.ok(Number.isInteger(handle.webPort) && handle.webPort > 0);
+
+    const baseUrl = `http://127.0.0.1:${handle.webPort}`;
+    const resRoot = await fetch(`${baseUrl}/`);
+    assert.equal(resRoot.status, 200);
+    assert.equal(resRoot.headers.get('cache-control'), 'no-store');
+    assert.match(resRoot.headers.get('content-type') || '', /^text\/html\b/i);
+
+    const html = await resRoot.text();
+    const cssMatch = /href="(\/styles\.css\?v=([a-z0-9]+))"/i.exec(html);
+    const jsMatch = /src="(\/app\.js\?v=([a-z0-9]+))"/i.exec(html);
+    assert.ok(cssMatch, 'index HTML must inject ?v= query string on /styles.css');
+    assert.ok(jsMatch, 'index HTML must inject ?v= query string on /app.js');
+    assert.equal(renderIndexHtml(), html);
+
+    for (const [assetPath, expectedCt] of [
+      ['/styles.css', /^text\/css\b/i],
+      [cssMatch[1], /^text\/css\b/i],
+      ['/app.js', /^application\/javascript\b/i],
+      [jsMatch[1], /^application\/javascript\b/i],
+    ]) {
+      const resAsset = await fetch(`${baseUrl}${assetPath}`);
+      assert.equal(resAsset.status, 200, `${assetPath} should return 200`);
+      assert.equal(resAsset.headers.get('cache-control'), 'no-store', `${assetPath} must have Cache-Control: no-store`);
+      assert.match(resAsset.headers.get('content-type') || '', expectedCt);
+      const body = await resAsset.text();
+      assert.ok(body.length > 0);
+    }
+  } finally {
+    if (handle) {
+      await handle.close();
+    }
+    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
+    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('listActiveBrokers safely cleans up stale mon_*.json while preserving malformed, replaced, and unprobed files', async () => {
+  const { root, appData } = createTempEnv();
+  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const prevPy = process.env.SERIAL_MONITOR_PYTHON;
+  const prevPath = process.env.PATH;
+
+  const runtimeDir = join(appData, 'sidecar_data', 'serial-monitor', 'monitor', 'data', 'runtime');
+  const locksDir = join(root, 'fake_ram', 'plugins', 'serial-monitor', '.locks');
+  mkdirSync(runtimeDir, { recursive: true });
+  mkdirSync(locksDir, { recursive: true });
+
+  const deadSrv = net.createServer();
+  await new Promise((r) => deadSrv.listen(0, '127.0.0.1', r));
+  const deadPort = deadSrv.address().port;
+  await new Promise((r) => deadSrv.close(r));
+
+  const victim = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+
+  // TCP server that replaces mon_replaced.json mid-probe before dropping the socket
+  let replacedPath = '';
+  const raceSrv = net.createServer((sock) => {
+    if (replacedPath) {
+      writeFileSync(
+        replacedPath,
+        JSON.stringify({
+          pid: victim.pid,
+          startFileTimeUtc: '999888777666555444',
+          target_key: 'rfc2217://127.0.0.1:54334',
+          port_url: 'rfc2217://127.0.0.1:54334?ign_set_control',
+          ctrl_host: '127.0.0.1',
+          ctrl_port: deadPort,
+        }),
+        'utf-8'
+      );
+    }
+    sock.destroy();
+  });
+  await new Promise((r) => raceSrv.listen(0, '127.0.0.1', r));
+  const racePort = raceSrv.address().port;
+
+  try {
+    process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
+    delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+
+    // 1. Dead PID -> mon_*.json and matching ram_lock_file are unlinked
+    const deadMon = join(runtimeDir, 'mon_dead0001.json');
+    const deadRamLock = join(locksDir, '999999-111111.json');
+    writeFileSync(deadRamLock, JSON.stringify({ pid: 999999, startFileTimeUtc: '111111' }), 'utf-8');
+    writeFileSync(
+      deadMon,
+      JSON.stringify({
+        pid: 999999,
+        startFileTimeUtc: '111111',
+        target_key: 'rfc2217://127.0.0.1:54330',
+        ctrl_host: '127.0.0.1',
+        ctrl_port: deadPort,
+        ram_lock_file: deadRamLock,
+      }),
+      'utf-8'
+    );
+
+    // 2. Mismatched startFileTimeUtc on live PID -> unlinked
+    const mismatchMon = join(runtimeDir, 'mon_mismatch0002.json');
+    writeFileSync(
+      mismatchMon,
+      JSON.stringify({
+        pid: victim.pid,
+        startFileTimeUtc: '123456789012345678',
+        target_key: 'rfc2217://127.0.0.1:54331',
+        ctrl_host: '127.0.0.1',
+        ctrl_port: deadPort,
+      }),
+      'utf-8'
+    );
+
+    // 3. Missing startFileTimeUtc on live PID -> unlinked
+    const missingFtMon = join(runtimeDir, 'mon_missingft0003.json');
+    writeFileSync(
+      missingFtMon,
+      JSON.stringify({
+        pid: victim.pid,
+        target_key: 'rfc2217://127.0.0.1:54332',
+        ctrl_host: '127.0.0.1',
+        ctrl_port: deadPort,
+      }),
+      'utf-8'
+    );
+
+    // 4. Malformed JSON -> preserved
+    const malformedMon = join(runtimeDir, 'mon_malformed0004.json');
+    writeFileSync(malformedMon, '{not valid json', 'utf-8');
+
+    // 5. Mid-probe replacement -> compare-before-unlink preserves replaced file
+    replacedPath = join(runtimeDir, 'mon_replaced0005.json');
+    writeFileSync(
+      replacedPath,
+      JSON.stringify({
+        pid: 999998,
+        startFileTimeUtc: '111111',
+        target_key: 'rfc2217://127.0.0.1:54334',
+        ctrl_host: '127.0.0.1',
+        ctrl_port: racePort,
+      }),
+      'utf-8'
+    );
+
+    assert.deepEqual(await listActiveBrokers(), []);
+    assert.equal(existsSync(deadMon), false, 'dead PID mon_*.json should be unlinked');
+    assert.equal(existsSync(deadRamLock), false, 'matching dead ram_lock_file should be unlinked');
+    assert.equal(existsSync(mismatchMon), false, 'mismatched startFileTimeUtc mon_*.json should be unlinked');
+    assert.equal(existsSync(missingFtMon), false, 'missing startFileTimeUtc mon_*.json should be unlinked');
+    assert.equal(existsSync(malformedMon), true, 'malformed mon_*.json must be preserved');
+    assert.equal(existsSync(replacedPath), true, 'mid-probe replaced mon_*.json must be preserved');
+
+    // 6. Both Python and PowerShell probes fail on live PID (!probe.ok) -> mon_*.json must be preserved
+    const unprobedMon = join(runtimeDir, 'mon_unprobed0006.json');
+    writeFileSync(
+      unprobedMon,
+      JSON.stringify({
+        pid: victim.pid,
+        startFileTimeUtc: '123456789012345678',
+        target_key: 'rfc2217://127.0.0.1:54335',
+        ctrl_host: '127.0.0.1',
+        ctrl_port: deadPort,
+      }),
+      'utf-8'
+    );
+    process.env.SERIAL_MONITOR_PYTHON = process.execPath;
+    process.env.PATH = root; // empty temp dir: powershell.exe cannot spawn -> probe.ok === false
+    assert.deepEqual(await listActiveBrokers(), []);
+    assert.equal(existsSync(unprobedMon), true, 'mon_*.json must be preserved when !probe.ok');
+    assert.equal(existsSync(malformedMon), true);
+  } finally {
+    await new Promise((r) => raceSrv.close(r));
+    if (victim.exitCode === null) victim.kill();
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevPy === undefined) delete process.env.SERIAL_MONITOR_PYTHON;
+    else process.env.SERIAL_MONITOR_PYTHON = prevPy;
+    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
+    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    rmSync(root, { recursive: true, force: true });
   }
 });

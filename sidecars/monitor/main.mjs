@@ -11,9 +11,10 @@
  *   - POST /api/action          (Execute one-click `reboot`, `mark`, `pause`, `resume`, or `stop`)
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   BrokerStreamManager,
   DEFAULT_BAUD,
@@ -30,6 +31,23 @@ const STATIC_ASSETS = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
   '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
 };
+
+const BOOT_ASSET_VERSION = Date.now().toString(36);
+
+function getAssetVersion(filename) {
+  try {
+    return Math.trunc(statSync(join(__dirname, filename)).mtimeMs).toString(36);
+  } catch {
+    return BOOT_ASSET_VERSION;
+  }
+}
+
+export function renderIndexHtml() {
+  const html = readFileSync(join(__dirname, 'index.html'), 'utf-8');
+  return html
+    .replace('href="/styles.css"', `href="/styles.css?v=${getAssetVersion('styles.css')}"`)
+    .replace('src="/app.js"', `src="/app.js?v=${getAssetVersion('app.js')}"`);
+}
 
 function getStateFilePath() {
   return join(resolveDataDir(), 'state.json');
@@ -185,16 +203,66 @@ function jsonError(ResponseCtor, message, status = 400) {
 // Sidecar HTTP Server Registration
 // ---------------------------------------------------------------------------
 
-export async function startSidecar() {
-  const { Response, SidecarApp } = await import('sidecar_sdk');
-  const app = new SidecarApp();
+async function loadSidecarSdk() {
+  try {
+    return await import('sidecar_sdk');
+  } catch (err) {
+    if (err?.code !== 'ERR_MODULE_NOT_FOUND') throw err;
+    const fallbackSdk = join(homedir(), '.gemini', 'antigravity', 'lib', 'node_modules', 'sidecar_sdk', 'index.mjs');
+    if (existsSync(fallbackSdk)) {
+      return await import(pathToFileURL(fallbackSdk).href);
+    }
+    throw err;
+  }
+}
 
-  app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
+export async function startSidecar(options = {}) {
+  const { Response, SidecarApp } = await loadSidecarSdk();
+  const hasCustomWebPort = options.webPort !== undefined && options.webPort !== null;
+  const hasCustomUiToken = options.uiToken !== undefined && options.uiToken !== null;
+  const savedSidecarEnv = {
+    ANTIGRAVITY_LS_ADDRESS: process.env.ANTIGRAVITY_LS_ADDRESS,
+    ANTIGRAVITY_CSRF_TOKEN: process.env.ANTIGRAVITY_CSRF_TOKEN,
+    ANTIGRAVITY_SIDECAR_WEB_PORT: process.env.ANTIGRAVITY_SIDECAR_WEB_PORT,
+    ANTIGRAVITY_SIDECAR_UI_TOKEN: process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN,
+  };
+  let app;
+  try {
+    if (hasCustomWebPort || hasCustomUiToken) {
+      if (!process.env.ANTIGRAVITY_LS_ADDRESS) process.env.ANTIGRAVITY_LS_ADDRESS = '127.0.0.1:1';
+      if (!process.env.ANTIGRAVITY_CSRF_TOKEN) process.env.ANTIGRAVITY_CSRF_TOKEN = 'sidecar-local';
+    }
+    if (hasCustomWebPort) {
+      process.env.ANTIGRAVITY_SIDECAR_WEB_PORT = String(options.webPort);
+    }
+    if (hasCustomUiToken) {
+      process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN = String(options.uiToken);
+    }
+    app = new SidecarApp();
+  } finally {
+    if (hasCustomWebPort || hasCustomUiToken) {
+      for (const [k, v] of Object.entries(savedSidecarEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  }
+
+  app.page('/', () =>
+    new Response(renderIndexHtml(), {
+      contentType: 'text/html; charset=utf-8',
+      headers: { 'Cache-Control': 'no-store' },
+    })
+  );
 
   for (const [route, [filename, contentType]] of Object.entries(STATIC_ASSETS)) {
     app.api(
       route,
-      () => new Response(readFileSync(join(__dirname, filename), 'utf-8'), { contentType }),
+      () =>
+        new Response(readFileSync(join(__dirname, filename), 'utf-8'), {
+          contentType,
+          headers: { 'Cache-Control': 'no-store' },
+        }),
       'GET'
     );
   }
@@ -406,15 +474,17 @@ export async function startSidecar() {
     'POST'
   );
 
-  function shutdown() {
-    streamManager.closeAll();
-    process.exit(0);
-  }
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
-
   console.log(`[serial_monitor] state file: ${getStateFilePath()}`);
-  app.run();
+  const server = await app.run();
+  return {
+    app,
+    server,
+    webPort: server.address().port,
+    close: async () => {
+      streamManager.closeAll();
+      await app.close();
+    },
+  };
 }
 
 const isEntrypoint = Boolean(
@@ -422,8 +492,19 @@ const isEntrypoint = Boolean(
     resolve(process.argv[1]).toLowerCase() === resolve(fileURLToPath(import.meta.url)).toLowerCase()
 );
 if (isEntrypoint) {
-  startSidecar().catch((err) => {
-    console.error('[serial_monitor] Sidecar failed to start:', err);
-    process.exit(1);
-  });
+  startSidecar()
+    .then((handle) => {
+      let shuttingDown = false;
+      const shutdown = () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        handle.close().finally(() => process.exit(0));
+      };
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+    })
+    .catch((err) => {
+      console.error('[serial_monitor] Sidecar failed to start:', err);
+      process.exit(1);
+    });
 }

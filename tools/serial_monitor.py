@@ -203,7 +203,7 @@ def resolve_ramdisk_plugin_root(drive_root_fn=None) -> str | None:
     if not os.path.isfile(crb_config):
         return None
     try:
-        with open(crb_config, "r", encoding="utf-8") as fh:
+        with open(crb_config, "r", encoding="utf-8-sig") as fh:
             cfg = json.load(fh)
     except Exception:
         return None
@@ -238,7 +238,9 @@ def resolve_default_log_target(target_key: str) -> tuple[str, str, str | None]:
     return os.path.join(resolve_disk_log_dir(), filename), "disk", None
 
 
-def _verify_ramdisk_still_eligible(ram_plugin_root: str) -> bool:
+def _verify_ramdisk_still_eligible(ram_plugin_root: str, drive_root_fn=None) -> bool:
+    if drive_root_fn is None:
+        drive_root_fn = lambda letter: f"{letter.upper()}:\\"
     crb_config = os.path.join(
         resolve_app_data_dir(),
         "sidecar_data",
@@ -247,12 +249,10 @@ def _verify_ramdisk_still_eligible(ram_plugin_root: str) -> bool:
         "data",
         "config.json",
     )
-    drive_part = os.path.splitdrive(os.path.abspath(ram_plugin_root))[0].rstrip(":").upper()
-    is_test_c_override = drive_part == "C"
     if not os.path.isfile(crb_config):
-        return is_test_c_override
+        return False
     try:
-        with open(crb_config, "r", encoding="utf-8") as fh:
+        with open(crb_config, "r", encoding="utf-8-sig") as fh:
             cfg = json.load(fh)
     except Exception:
         return False
@@ -260,13 +260,18 @@ def _verify_ramdisk_still_eligible(ram_plugin_root: str) -> bool:
     if parsed is None:
         return False
     drive_upper, segments = parsed
-    if not is_test_c_override:
-        expected_root = os.path.join(f"{drive_upper}:\\", *segments) if segments else f"{drive_upper}:\\"
-        expected_plugin_root = os.path.join(expected_root, "plugins", "serial-monitor")
-        if os.path.normcase(os.path.abspath(expected_plugin_root)) != os.path.normcase(
-            os.path.abspath(ram_plugin_root)
-        ):
-            return False
+    try:
+        drive_root = drive_root_fn(drive_upper)
+    except Exception:
+        return False
+    if not drive_root or not os.path.isdir(drive_root):
+        return False
+    expected_root = os.path.join(drive_root, *segments) if segments else drive_root
+    expected_plugin_root = os.path.join(expected_root, "plugins", "serial-monitor")
+    if os.path.normcase(os.path.abspath(expected_plugin_root)) != os.path.normcase(
+        os.path.abspath(ram_plugin_root)
+    ):
+        return False
     return True
 
 
@@ -284,7 +289,7 @@ def notify_cached_ram_build(async_fire: bool = True) -> None:
         try:
             if not os.path.isfile(runtime_path):
                 return
-            with open(runtime_path, "r", encoding="utf-8") as fh:
+            with open(runtime_path, "r", encoding="utf-8-sig") as fh:
                 rt = json.load(fh)
             port = int(rt.get("port", 0))
             token = str(rt.get("token") or "").strip()
@@ -427,11 +432,17 @@ def get_process_start_filetime_utc(pid: int | None = None) -> str | None:
     k32 = _kernel32()
     if pid is None:
         return _read_handle_start_filetime_utc(k32, k32.GetCurrentProcess())
-    if int(pid) <= 0:
+    if isinstance(pid, bool):
+        return None
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid_int <= 0:
         return None
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     SYNCHRONIZE = 0x00100000
-    handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
+    handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid_int)
     if not handle:
         return None
     try:
@@ -444,6 +455,8 @@ def get_process_start_filetime_utc(pid: int | None = None) -> str | None:
 
 def is_verified_process_alive(pid: int, expected_start_ft: str | None) -> bool:
     """Return True iff `pid` is currently running and matches non-empty `expected_start_ft` on Windows."""
+    if isinstance(pid, bool):
+        return False
     try:
         pid_int = int(pid)
     except (TypeError, ValueError):
@@ -468,7 +481,7 @@ def terminate_verified_process(pid: int, expected_start_ft: str | None, wait_sec
     Zero-TOCTOU termination: open ONE handle with QUERY | TERMINATE | SYNCHRONIZE,
     verify GetProcessTimes on that exact handle against non-empty `expected_start_ft`, then TerminateProcess.
     """
-    if os.name != "nt":
+    if os.name != "nt" or isinstance(pid, bool):
         return False
     try:
         pid_int = int(pid)
@@ -630,7 +643,25 @@ def send_ctrl_request(ctrl_host: str, ctrl_port: int, payload: dict, timeout: fl
     return json.loads(raw) if raw else {"ok": False, "error": "empty response"}
 
 
+def _normalize_start_ft(val: object) -> str:
+    return str(val).strip() if val is not None else ""
+
+
 def _cleanup_stale_state_file(fpath: str, info: dict | None = None) -> None:
+    if isinstance(info, dict) and "pid" in info:
+        try:
+            with open(fpath, "r", encoding="utf-8-sig") as fh:
+                cur = json.load(fh)
+            if isinstance(cur, dict) and (
+                cur.get("pid") != info.get("pid")
+                or _normalize_start_ft(cur.get("startFileTimeUtc"))
+                != _normalize_start_ft(info.get("startFileTimeUtc"))
+            ):
+                return
+        except FileNotFoundError:
+            return
+        except Exception:
+            pass
     try:
         os.remove(fpath)
     except OSError:
@@ -656,7 +687,7 @@ def list_active_monitors(cleanup_stale: bool = True) -> list[dict]:
         fpath = os.path.join(runtime_dir, name)
         info = None
         try:
-            with open(fpath, "r", encoding="utf-8") as fh:
+            with open(fpath, "r", encoding="utf-8-sig") as fh:
                 info = json.load(fh)
             if not isinstance(info, dict):
                 if cleanup_stale:
@@ -721,9 +752,13 @@ def stop_monitor_entry(mon: dict) -> bool:
     if not is_verified_process_alive(pid, start_ft):
         if state_file and os.path.isfile(state_file):
             try:
-                with open(state_file, "r", encoding="utf-8") as fh:
+                with open(state_file, "r", encoding="utf-8-sig") as fh:
                     cur = json.load(fh)
-                if cur.get("pid") == pid:
+                if (
+                    isinstance(cur, dict)
+                    and cur.get("pid") == pid
+                    and _normalize_start_ft(cur.get("startFileTimeUtc")) == _normalize_start_ft(start_ft)
+                ):
                     os.remove(state_file)
             except Exception:
                 try:
@@ -880,6 +915,7 @@ class SerialBrokerDaemon:
         host_name: str | None = None,
         log_storage: str = "disk",
         ram_plugin_root: str | None = None,
+        drive_root_fn=None,
     ):
         self.port_url = port_url
         self.target_key = canonical_target_key(port_url)
@@ -887,6 +923,7 @@ class SerialBrokerDaemon:
         self.log_file = os.path.abspath(log_file)
         self.log_storage = log_storage if log_storage in ("ramdisk", "disk") else "disk"
         self.ram_plugin_root = os.path.abspath(ram_plugin_root) if ram_plugin_root else None
+        self._drive_root_fn = drive_root_fn
         self._truncate = bool(truncate)
         self.idle_timeout = idle_timeout
         self.host_pid = host_pid
@@ -947,19 +984,29 @@ class SerialBrokerDaemon:
             if not fname.endswith(".json"):
                 continue
             fpath = os.path.join(locks_dir, fname)
-            pid = None
-            start_ft = None
+            pid: int | None = None
+            start_ft: str | None = None
             try:
-                with open(fpath, "r", encoding="utf-8") as fh:
+                with open(fpath, "r", encoding="utf-8-sig") as fh:
                     obj = json.load(fh)
                 if isinstance(obj, dict):
-                    pid = obj.get("pid")
-                    start_ft = obj.get("startFileTimeUtc")
+                    raw_pid = obj.get("pid")
+                    raw_ft = obj.get("startFileTimeUtc")
+                    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+                        pid = raw_pid
+                    if isinstance(raw_ft, str) and re.fullmatch(r"[0-9]+", raw_ft):
+                        start_ft = raw_ft
             except Exception:
-                m = re.match(r"^(\d+)-(\d+)\.json$", fname)
+                pass
+            if pid is None or start_ft is None:
+                m = re.fullmatch(r"([0-9]+)-([0-9]+)\.json", fname)
                 if m:
-                    pid = int(m.group(1))
-                    start_ft = m.group(2)
+                    cand_pid = int(m.group(1))
+                    if cand_pid > 0:
+                        pid = cand_pid
+                        start_ft = m.group(2)
+            if pid is None or start_ft is None:
+                continue
             if not is_verified_process_alive(pid, start_ft):
                 try:
                     os.remove(fpath)
@@ -990,7 +1037,7 @@ class SerialBrokerDaemon:
                     json.dump(lock_data, fh, indent=2)
                 os.replace(tmp_lock, lock_path)
 
-                if not _verify_ramdisk_still_eligible(plugin_root):
+                if not _verify_ramdisk_still_eligible(plugin_root, drive_root_fn=self._drive_root_fn):
                     try:
                         os.remove(lock_path)
                     except OSError:
@@ -1162,9 +1209,13 @@ class SerialBrokerDaemon:
     def _remove_state_file(self) -> None:
         try:
             if os.path.isfile(self.state_file):
-                with open(self.state_file, "r", encoding="utf-8") as fh:
+                with open(self.state_file, "r", encoding="utf-8-sig") as fh:
                     cur = json.load(fh)
-                if cur.get("pid") == os.getpid():
+                if (
+                    isinstance(cur, dict)
+                    and cur.get("pid") == os.getpid()
+                    and _normalize_start_ft(cur.get("startFileTimeUtc")) == _normalize_start_ft(self._start_ft)
+                ):
                     os.remove(self.state_file)
         except Exception:
             pass
@@ -1747,7 +1798,7 @@ class UploadPortLease:
                     return self
                 info = None
                 try:
-                    with open(sf, "r", encoding="utf-8") as fh:
+                    with open(sf, "r", encoding="utf-8-sig") as fh:
                         info = json.load(fh)
                 except Exception:
                     info = None

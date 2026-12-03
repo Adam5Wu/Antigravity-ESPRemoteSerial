@@ -678,7 +678,8 @@ while True:
             json.dump({"port": http_port, "token": "secret-tok-123"}, fh)
         self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
 
-        ram_plugin_root = os.path.join(self.tmp_root, "ram_root", "plugins", "serial-monitor")
+        ram_drive = os.path.join(self.tmp_root, "ram_root")
+        ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
         locks_dir = os.path.join(ram_plugin_root, ".locks")
         os.makedirs(locks_dir, exist_ok=True)
         stale_lock = os.path.join(locks_dir, "999999-111111.json")
@@ -689,21 +690,21 @@ while True:
         proc = None
         try:
             env = self._sub_env(HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9")
+            broker_code = (
+                "import sys; sys.path.insert(0, sys.argv[1]); import serial_monitor as sm; "
+                "sys.exit(sm.SerialBrokerDaemon(sys.argv[2], 74880, sys.argv[3], idle_timeout=30.0, "
+                "log_storage='ramdisk', ram_plugin_root=sys.argv[4], drive_root_fn=lambda _: sys.argv[5]).run())"
+            )
             proc = subprocess.Popen(
                 [
                     sys.executable,
-                    SERIAL_MONITOR_PATH,
-                    "_broker",
-                    "--port",
+                    "-c",
+                    broker_code,
+                    TOOLS_DIR,
                     srv.port_url,
-                    "--idle-timeout",
-                    "30",
-                    "--log",
                     ram_log,
-                    "--log-storage",
-                    "ramdisk",
-                    "--ram-plugin-root",
                     ram_plugin_root,
+                    ram_drive,
                 ],
                 env=env,
                 stdout=subprocess.DEVNULL,
@@ -820,7 +821,9 @@ while True:
 
     def test_runtime_disk_failover_and_reboot_capture(self) -> None:
         srv = MockTcpSerialServer()
-        ram_plugin_root = os.path.join(self.tmp_root, "ram_failover", "plugins", "serial-monitor")
+        self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
+        ram_drive = os.path.join(self.tmp_root, "ram_failover")
+        ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
         ram_log = os.path.join(ram_plugin_root, "logs", "failover.log")
         os.makedirs(os.path.join(ram_plugin_root, "logs"), exist_ok=True)
 
@@ -831,6 +834,7 @@ while True:
             idle_timeout=30.0,
             log_storage="ramdisk",
             ram_plugin_root=ram_plugin_root,
+            drive_root_fn=lambda _: ram_drive,
         )
         t = threading.Thread(target=daemon.run, daemon=True)
         t.start()
@@ -909,6 +913,142 @@ while True:
                 pass
             t.join(timeout=3.0)
             srv.close()
+
+    def test_sweep_dead_ram_locks_preserves_unparsed_and_uses_filename_fallback(self) -> None:
+        locks_dir = os.path.join(self.tmp_root, "locks_sweep")
+        os.makedirs(locks_dir, exist_ok=True)
+
+        live_ft = sm.get_process_start_filetime_utc(None)
+        self.assertIsNotNone(live_ft)
+
+        def _w(name: str, text: str, encoding: str = "utf-8") -> str:
+            p = os.path.join(locks_dir, name)
+            with open(p, "w", encoding=encoding) as fh:
+                fh.write(text)
+            return p
+
+        # (a) Corrupt/unreadable JSON with non-matching filename -> preserved
+        p_helper_bad = _w("helper.json", "{not valid json")
+        p_partial_bad = _w("partial.json", "")
+
+        # (b) Valid JSON with missing fields or invalid types and non-matching filename -> preserved
+        p_missing_ft = _w("no_ft.json", json.dumps({"pid": 999999}))
+        p_missing_pid = _w("no_pid.json", json.dumps({"startFileTimeUtc": "111111"}))
+        p_bool_pid = _w("bool_pid.json", json.dumps({"pid": True, "startFileTimeUtc": "111111"}))
+        p_int_ft = _w("int_ft.json", json.dumps({"pid": 999999, "startFileTimeUtc": 111111}))
+        p_non_dict = _w("list.json", "[1, 2, 3]")
+
+        # (c) Live <pid>-<ft>.json with corrupt JSON (or UTF-8 BOM valid JSON) -> preserved via filename fallback / BOM
+        p_live_corrupt = _w(f"{os.getpid()}-{live_ft}.json", "{corrupt")
+        p_live_bom = _w("live_bom.json", json.dumps({"pid": os.getpid(), "startFileTimeUtc": live_ft}), encoding="utf-8-sig")
+
+        # (d) Dead 999999-111111.json (corrupt JSON) and 999998-222222.json (missing field) -> pruned via filename fallback
+        p_dead_corrupt = _w("999999-111111.json", "{corrupt")
+        p_dead_missing = _w("999998-222222.json", json.dumps({"pid": True}))
+        p_dead_bom = _w("dead_bom.json", json.dumps({"pid": 999997, "startFileTimeUtc": "333333"}), encoding="utf-8-sig")
+
+        # (e) Non-.json temp file -> preserved
+        p_tmp = _w("x.json.tmp.1", "temp")
+
+        sm.SerialBrokerDaemon._sweep_dead_ram_locks(locks_dir)
+
+        for preserved in (
+            p_helper_bad,
+            p_partial_bad,
+            p_missing_ft,
+            p_missing_pid,
+            p_bool_pid,
+            p_int_ft,
+            p_non_dict,
+            p_live_corrupt,
+            p_live_bom,
+            p_tmp,
+        ):
+            self.assertTrue(os.path.isfile(preserved), f"Expected preserved lock file: {preserved}")
+
+        for pruned in (p_dead_corrupt, p_dead_missing, p_dead_bom):
+            self.assertFalse(os.path.exists(pruned), f"Expected pruned dead lock file: {pruned}")
+
+    def test_verify_ramdisk_still_eligible_no_c_bypass_and_utf8_sig(self) -> None:
+        fake_drive = os.path.join(self.tmp_root, "fake_r")
+        os.makedirs(fake_drive, exist_ok=True)
+        c_plugin_root = os.path.join(fake_drive, "plugins", "serial-monitor")
+        os.makedirs(c_plugin_root, exist_ok=True)
+
+        # Missing config.json -> must return False even for C:\ paths (no C: bypass)
+        self.assertFalse(sm._verify_ramdisk_still_eligible(c_plugin_root))
+        self.assertFalse(sm._verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
+
+        # Valid config.json with UTF-8 BOM and driveLetter "R"
+        crb_dir = os.path.join(self.app_data, "sidecar_data", "cached-ram-build", "manager", "data")
+        os.makedirs(crb_dir, exist_ok=True)
+        crb_cfg_path = os.path.join(crb_dir, "config.json")
+        with open(crb_cfg_path, "w", encoding="utf-8-sig") as fh:
+            json.dump({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}}, fh)
+
+        # Default drive_root_fn resolves R:\ -> mismatch with C:\ path must return False
+        self.assertFalse(sm._verify_ramdisk_still_eligible(c_plugin_root))
+
+        # Matching drive_root_fn accepts UTF-8 BOM config.json
+        resolved = sm.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive)
+        self.assertEqual(resolved, c_plugin_root)
+        self.assertTrue(sm._verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
+
+        # Non-active state or pendingJob != None rejects even with matching drive_root_fn
+        with open(crb_cfg_path, "w", encoding="utf-8-sig") as fh:
+            json.dump({"state": "dormant", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}}, fh)
+        self.assertFalse(sm._verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
+
+        with open(crb_cfg_path, "w", encoding="utf-8-sig") as fh:
+            json.dump({"state": "active", "pendingJob": {"action": "rebuild"}, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}}, fh)
+        self.assertFalse(sm._verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
+
+    def test_state_file_removal_checks_start_filetime_utc(self) -> None:
+        key = sm.canonical_target_key("rfc2217://127.0.0.1:43999?ign_set_control")
+        state_path = sm.state_file_for_key(key)
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+
+        # 1. stop_monitor_entry must NOT unlink state_file if PID matches but startFileTimeUtc differs
+        with open(state_path, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 999999, "startFileTimeUtc": "222222222222222222", "target_key": key}, fh)
+        res = sm.stop_monitor_entry(
+            {
+                "pid": 999999,
+                "startFileTimeUtc": "111111111111111111",
+                "target_key": key,
+                "state_file": state_path,
+                "unresponsive": True,
+            }
+        )
+        self.assertTrue(res)
+        self.assertTrue(os.path.isfile(state_path), "stop_monitor_entry must preserve state_file on startFileTimeUtc mismatch")
+
+        # Matching pid AND startFileTimeUtc -> removed
+        res2 = sm.stop_monitor_entry(
+            {
+                "pid": 999999,
+                "startFileTimeUtc": "222222222222222222",
+                "target_key": key,
+                "state_file": state_path,
+                "unresponsive": True,
+            }
+        )
+        self.assertTrue(res2)
+        self.assertFalse(os.path.exists(state_path))
+
+        # 2. SerialBrokerDaemon._remove_state_file must NOT unlink if startFileTimeUtc differs
+        log_path = os.path.join(self.tmp_root, "remove_state_test.log")
+        daemon = sm.SerialBrokerDaemon("rfc2217://127.0.0.1:43999?ign_set_control", 74880, log_path)
+        with open(daemon.state_file, "w", encoding="utf-8") as fh:
+            json.dump({"pid": os.getpid(), "startFileTimeUtc": "999999999999999999", "target_key": key}, fh)
+        daemon._remove_state_file()
+        self.assertTrue(os.path.isfile(daemon.state_file), "_remove_state_file must preserve state_file on startFileTimeUtc mismatch")
+
+        # Matching pid AND startFileTimeUtc -> removed
+        with open(daemon.state_file, "w", encoding="utf-8") as fh:
+            json.dump({"pid": os.getpid(), "startFileTimeUtc": daemon._start_ft, "target_key": key}, fh)
+        daemon._remove_state_file()
+        self.assertFalse(os.path.exists(daemon.state_file))
 
 
 if __name__ == "__main__":
