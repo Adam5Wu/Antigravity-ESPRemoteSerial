@@ -261,6 +261,11 @@ button:disabled {
   animation: pulse 1.1s infinite ease-in-out;
 }
 
+.chip-dot.unresponsive {
+  background: var(--sm-error);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sm-error) 24%, transparent);
+}
+
 @keyframes pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
@@ -573,6 +578,11 @@ button:disabled {
 .status-pill.state-reconnecting {
   background: color-mix(in srgb, var(--sm-warning) 16%, transparent);
   color: var(--sm-warning);
+}
+
+.status-pill.state-unresponsive {
+  background: color-mix(in srgb, var(--sm-error) 18%, transparent);
+  color: var(--sm-error);
 }
 
 .endpoint-summary {

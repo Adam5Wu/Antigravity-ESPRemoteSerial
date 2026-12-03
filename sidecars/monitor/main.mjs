@@ -12,10 +12,8 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Response, SidecarApp } from 'sidecar_sdk';
 import {
   BrokerStreamManager,
   DEFAULT_BAUD,
@@ -23,6 +21,7 @@ import {
   describeEndpoint,
   listActiveBrokers,
   normalizeTargetInput,
+  resolveDataDir,
 } from './broker_client.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -32,25 +31,19 @@ const STATIC_ASSETS = {
   '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
 };
 
-function resolveDataDir() {
-  if (process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR) {
-    return process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  }
-  return join(homedir(), '.gemini', 'antigravity', 'sidecar_data', 'serial-monitor', 'monitor', 'data');
+function getStateFilePath() {
+  return join(resolveDataDir(), 'state.json');
 }
 
-const DATA_DIR = resolveDataDir();
-const STATE_FILE = join(DATA_DIR, 'state.json');
-
-function loadPersistedState() {
+function loadPersistedStateFrom(stateFile) {
   const fallback = {
     version: 1,
     targets: {},
     lastSelectedTargetKey: null,
   };
   try {
-    if (!existsSync(STATE_FILE)) return fallback;
-    const raw = JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
+    if (!existsSync(stateFile)) return fallback;
+    const raw = JSON.parse(readFileSync(stateFile, 'utf-8'));
     const targets = {};
     if (raw?.targets && typeof raw.targets === 'object') {
       for (const [, entry] of Object.entries(raw.targets)) {
@@ -87,22 +80,35 @@ function loadPersistedState() {
   }
 }
 
-const persisted = loadPersistedState();
+let cachedStateFile = null;
+let cachedPersisted = null;
+
+function getPersistedState() {
+  const stateFile = getStateFilePath();
+  if (!cachedPersisted || cachedStateFile !== stateFile) {
+    cachedStateFile = stateFile;
+    cachedPersisted = loadPersistedStateFrom(stateFile);
+  }
+  return cachedPersisted;
+}
 
 function savePersistedState() {
+  const stateFile = getStateFilePath();
+  const data = getPersistedState();
   try {
-    mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = `${STATE_FILE}.tmp`;
-    writeFileSync(tmp, JSON.stringify(persisted, null, 2), 'utf-8');
-    renameSync(tmp, STATE_FILE);
+    mkdirSync(dirname(stateFile), { recursive: true });
+    const tmp = `${stateFile}.tmp`;
+    writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+    renameSync(tmp, stateFile);
   } catch (err) {
     console.error('[serial_monitor] Failed to persist state.json:', err.message);
   }
 }
 
-const streamManager = new BrokerStreamManager();
+export const streamManager = new BrokerStreamManager();
 
-async function buildMergedTargets() {
+export async function buildMergedTargets() {
+  const persisted = getPersistedState();
   const activeBrokers = await listActiveBrokers();
   streamManager.syncActiveBrokers(activeBrokers);
   const brokerMap = new Map();
@@ -140,6 +146,7 @@ async function buildMergedTargets() {
         ? {
             pid: broker.pid,
             state: broker.state || 'unknown',
+            unresponsive: Boolean(broker.unresponsive || broker.state === 'unresponsive'),
             baud: broker.baud,
             watcherCount: Number(broker.watcher_count ?? 0),
             watchers: Array.isArray(broker.watchers) ? broker.watchers : [],
@@ -150,6 +157,7 @@ async function buildMergedTargets() {
               typeof broker.idle_seconds_remaining === 'number' ? broker.idle_seconds_remaining : null,
             startedAt: broker.started_at || null,
             logFile: broker.log_file || null,
+            logStorage: broker.log_storage || null,
           }
         : null,
     });
@@ -166,8 +174,8 @@ async function buildMergedTargets() {
   return items;
 }
 
-function jsonError(message, status = 400) {
-  return new Response(JSON.stringify({ ok: false, error: message }), {
+function jsonError(ResponseCtor, message, status = 400) {
+  return new ResponseCtor(JSON.stringify({ ok: false, error: message }), {
     status,
     contentType: 'application/json',
   });
@@ -177,227 +185,245 @@ function jsonError(message, status = 400) {
 // Sidecar HTTP Server Registration
 // ---------------------------------------------------------------------------
 
-const app = new SidecarApp();
+export async function startSidecar() {
+  const { Response, SidecarApp } = await import('sidecar_sdk');
+  const app = new SidecarApp();
 
-app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
+  app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
 
-for (const [route, [filename, contentType]] of Object.entries(STATIC_ASSETS)) {
+  for (const [route, [filename, contentType]] of Object.entries(STATIC_ASSETS)) {
+    app.api(
+      route,
+      () => new Response(readFileSync(join(__dirname, filename), 'utf-8'), { contentType }),
+      'GET'
+    );
+  }
+
   app.api(
-    route,
-    () => new Response(readFileSync(join(__dirname, filename), 'utf-8'), { contentType }),
+    '/api/targets',
+    async () => {
+      const persisted = getPersistedState();
+      const targets = await buildMergedTargets();
+      return {
+        ok: true,
+        targets,
+        lastSelectedTargetKey: persisted.lastSelectedTargetKey,
+      };
+    },
     'GET'
   );
-}
 
-app.api(
-  '/api/targets',
-  async () => {
-    const targets = await buildMergedTargets();
-    return {
-      ok: true,
-      targets,
-      lastSelectedTargetKey: persisted.lastSelectedTargetKey,
-    };
-  },
-  'GET'
-);
+  app.api(
+    '/api/targets/save',
+    async (data) => {
+      try {
+        const persisted = getPersistedState();
+        const spec = normalizeTargetInput(data || {});
+        const prevKey = data?.prevTargetKey ? canonicalTargetKey(data.prevTargetKey) : null;
+        const existing = persisted.targets[spec.targetKey] || (prevKey ? persisted.targets[prevKey] : null);
 
-app.api(
-  '/api/targets/save',
-  async (data) => {
-    try {
-      const spec = normalizeTargetInput(data || {});
-      const prevKey = data?.prevTargetKey ? canonicalTargetKey(data.prevTargetKey) : null;
-      const existing = persisted.targets[spec.targetKey] || (prevKey ? persisted.targets[prevKey] : null);
+        if (prevKey && prevKey !== spec.targetKey) {
+          delete persisted.targets[prevKey];
+        }
 
-      if (prevKey && prevKey !== spec.targetKey) {
-        delete persisted.targets[prevKey];
+        persisted.targets[spec.targetKey] = {
+          targetKey: spec.targetKey,
+          portUrl: spec.portUrl,
+          baud: spec.baud,
+          nickname: spec.nickname,
+          createdAt: existing?.createdAt || new Date().toISOString(),
+          lastUsedAt: existing?.lastUsedAt || new Date().toISOString(),
+        };
+        persisted.lastSelectedTargetKey = spec.targetKey;
+        savePersistedState();
+
+        return {
+          ok: true,
+          targetKey: spec.targetKey,
+          targets: await buildMergedTargets(),
+        };
+      } catch (err) {
+        return jsonError(Response, err.message || 'Invalid target configuration', 400);
       }
+    },
+    'POST'
+  );
 
-      persisted.targets[spec.targetKey] = {
-        targetKey: spec.targetKey,
-        portUrl: spec.portUrl,
-        baud: spec.baud,
-        nickname: spec.nickname,
-        createdAt: existing?.createdAt || new Date().toISOString(),
-        lastUsedAt: existing?.lastUsedAt || new Date().toISOString(),
-      };
-      persisted.lastSelectedTargetKey = spec.targetKey;
+  app.api(
+    '/api/targets/delete',
+    async (data) => {
+      const key = canonicalTargetKey(data?.targetKey || '');
+      if (!key) return jsonError(Response, 'Missing targetKey', 400);
+
+      const persisted = getPersistedState();
+      delete persisted.targets[key];
+      if (persisted.lastSelectedTargetKey === key) {
+        persisted.lastSelectedTargetKey = null;
+      }
       savePersistedState();
 
       return {
         ok: true,
-        targetKey: spec.targetKey,
         targets: await buildMergedTargets(),
       };
-    } catch (err) {
-      return jsonError(err.message || 'Invalid target configuration', 400);
-    }
-  },
-  'POST'
-);
+    },
+    'POST'
+  );
 
-app.api(
-  '/api/targets/delete',
-  async (data) => {
-    const key = canonicalTargetKey(data?.targetKey || '');
-    if (!key) return jsonError('Missing targetKey', 400);
+  app.api(
+    '/api/connect',
+    async (data) => {
+      try {
+        const persisted = getPersistedState();
+        const clientId = String(data?.clientId || 'default').trim() || 'default';
+        let portUrl = '';
+        let baud = DEFAULT_BAUD;
+        let targetKey = data?.targetKey ? canonicalTargetKey(data.targetKey) : '';
 
-    delete persisted.targets[key];
-    if (persisted.lastSelectedTargetKey === key) {
-      persisted.lastSelectedTargetKey = null;
-    }
-    savePersistedState();
+        if (data?.host || data?.portUrl) {
+          const spec = normalizeTargetInput(data);
+          targetKey = spec.targetKey;
+          portUrl = spec.portUrl;
+          baud = spec.baud;
 
-    return {
-      ok: true,
-      targets: await buildMergedTargets(),
-    };
-  },
-  'POST'
-);
-
-app.api(
-  '/api/connect',
-  async (data) => {
-    try {
-      const clientId = String(data?.clientId || 'default').trim() || 'default';
-      let portUrl = '';
-      let baud = DEFAULT_BAUD;
-      let targetKey = data?.targetKey ? canonicalTargetKey(data.targetKey) : '';
-
-      if (data?.host || data?.portUrl) {
-        const spec = normalizeTargetInput(data);
-        targetKey = spec.targetKey;
-        portUrl = spec.portUrl;
-        baud = spec.baud;
-
-        if (data?.save) {
-          const prevKey = data?.prevTargetKey ? canonicalTargetKey(data.prevTargetKey) : null;
-          if (prevKey && prevKey !== spec.targetKey) {
-            delete persisted.targets[prevKey];
+          if (data?.save) {
+            const prevKey = data?.prevTargetKey ? canonicalTargetKey(data.prevTargetKey) : null;
+            if (prevKey && prevKey !== spec.targetKey) {
+              delete persisted.targets[prevKey];
+            }
+            const existing = persisted.targets[spec.targetKey];
+            persisted.targets[spec.targetKey] = {
+              targetKey: spec.targetKey,
+              portUrl: spec.portUrl,
+              baud: spec.baud,
+              nickname: spec.nickname || existing?.nickname || '',
+              createdAt: existing?.createdAt || new Date().toISOString(),
+              lastUsedAt: new Date().toISOString(),
+            };
           }
-          const existing = persisted.targets[spec.targetKey];
-          persisted.targets[spec.targetKey] = {
-            targetKey: spec.targetKey,
-            portUrl: spec.portUrl,
-            baud: spec.baud,
-            nickname: spec.nickname || existing?.nickname || '',
-            createdAt: existing?.createdAt || new Date().toISOString(),
-            lastUsedAt: new Date().toISOString(),
-          };
-        }
-      } else if (targetKey) {
-        const saved = persisted.targets[targetKey];
-        if (saved) {
-          portUrl = saved.portUrl;
-          baud = data?.baud ? Number(data.baud) : saved.baud;
-          saved.lastUsedAt = new Date().toISOString();
+        } else if (targetKey) {
+          const saved = persisted.targets[targetKey];
+          if (saved) {
+            portUrl = saved.portUrl;
+            baud = data?.baud ? Number(data.baud) : saved.baud;
+            saved.lastUsedAt = new Date().toISOString();
+          } else {
+            portUrl = targetKey;
+            if (/^rfc2217:\/\//i.test(portUrl) && !portUrl.includes('?')) {
+              portUrl = `${portUrl}?ign_set_control`;
+            }
+            if (data?.baud) baud = Number(data.baud);
+          }
         } else {
-          portUrl = targetKey;
-          if (/^rfc2217:\/\//i.test(portUrl) && !portUrl.includes('?')) {
-            portUrl = `${portUrl}?ign_set_control`;
-          }
-          if (data?.baud) baud = Number(data.baud);
+          return jsonError(Response, 'Specify a targetKey or host/port configuration', 400);
         }
-      } else {
-        return jsonError('Specify a targetKey or host/port configuration', 400);
+
+        persisted.lastSelectedTargetKey = targetKey;
+        savePersistedState();
+
+        const snapshot = await streamManager.connect({
+          targetKey,
+          portUrl,
+          baud,
+          clientId,
+          spawnIfMissing: data?.spawnIfMissing !== false,
+        });
+
+        return {
+          ok: true,
+          snapshot,
+          targets: await buildMergedTargets(),
+        };
+      } catch (err) {
+        return jsonError(Response, err.message || 'Failed to connect to serial broker', 502);
+      }
+    },
+    'POST'
+  );
+
+  app.api(
+    '/api/detach',
+    async (data) => {
+      const clientId = String(data?.clientId || '').trim();
+      const targetKey = data?.targetKey ? canonicalTargetKey(data.targetKey) : '';
+
+      if (targetKey) {
+        streamManager.detachClient(targetKey, clientId || null);
+      } else if (clientId) {
+        streamManager.detachClientEverywhere(clientId);
       }
 
-      persisted.lastSelectedTargetKey = targetKey;
-      savePersistedState();
+      return {
+        ok: true,
+        targets: await buildMergedTargets(),
+      };
+    },
+    'POST'
+  );
 
-      const snapshot = await streamManager.connect({
+  app.api(
+    '/api/stream',
+    async (data) => {
+      const targetKey = canonicalTargetKey(data?.targetKey || '');
+      if (!targetKey) return jsonError(Response, 'Missing targetKey', 400);
+
+      const snapshot = await streamManager.poll({
         targetKey,
-        portUrl,
-        baud,
-        clientId,
-        spawnIfMissing: data?.spawnIfMissing !== false,
+        clientId: String(data?.clientId || 'default'),
+        sinceSeq: Number(data?.sinceSeq || 0),
+        sinceStateSeq: Number(data?.sinceStateSeq || 0),
+        waitMs: Number(data?.waitMs ?? 10_000),
       });
 
       return {
         ok: true,
-        snapshot,
-        targets: await buildMergedTargets(),
+        ...snapshot,
       };
-    } catch (err) {
-      return jsonError(err.message || 'Failed to connect to serial broker', 502);
-    }
-  },
-  'POST'
-);
+    },
+    'GET'
+  );
 
-app.api(
-  '/api/detach',
-  async (data) => {
-    const clientId = String(data?.clientId || '').trim();
-    const targetKey = data?.targetKey ? canonicalTargetKey(data.targetKey) : '';
+  app.api(
+    '/api/action',
+    async (data) => {
+      const targetKey = canonicalTargetKey(data?.targetKey || '');
+      const action = String(data?.action || '').trim();
+      if (!targetKey || !action) {
+        return jsonError(Response, 'Missing targetKey or action', 400);
+      }
 
-    if (targetKey) {
-      streamManager.detachClient(targetKey, clientId || null);
-    } else if (clientId) {
-      streamManager.detachClientEverywhere(clientId);
-    }
+      try {
+        const result = await streamManager.executeAction(targetKey, action, data || {});
+        return {
+          ok: true,
+          result,
+          targets: await buildMergedTargets(),
+        };
+      } catch (err) {
+        return jsonError(Response, err.message || `Action '${action}' failed`, 502);
+      }
+    },
+    'POST'
+  );
 
-    return {
-      ok: true,
-      targets: await buildMergedTargets(),
-    };
-  },
-  'POST'
-);
+  function shutdown() {
+    streamManager.closeAll();
+    process.exit(0);
+  }
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 
-app.api(
-  '/api/stream',
-  async (data) => {
-    const targetKey = canonicalTargetKey(data?.targetKey || '');
-    if (!targetKey) return jsonError('Missing targetKey', 400);
-
-    const snapshot = await streamManager.poll({
-      targetKey,
-      clientId: String(data?.clientId || 'default'),
-      sinceSeq: Number(data?.sinceSeq || 0),
-      sinceStateSeq: Number(data?.sinceStateSeq || 0),
-      waitMs: Number(data?.waitMs ?? 10_000),
-    });
-
-    return {
-      ok: true,
-      ...snapshot,
-    };
-  },
-  'GET'
-);
-
-app.api(
-  '/api/action',
-  async (data) => {
-    const targetKey = canonicalTargetKey(data?.targetKey || '');
-    const action = String(data?.action || '').trim();
-    if (!targetKey || !action) {
-      return jsonError('Missing targetKey or action', 400);
-    }
-
-    try {
-      const result = await streamManager.executeAction(targetKey, action, data || {});
-      return {
-        ok: true,
-        result,
-        targets: await buildMergedTargets(),
-      };
-    } catch (err) {
-      return jsonError(err.message || `Action '${action}' failed`, 502);
-    }
-  },
-  'POST'
-);
-
-function shutdown() {
-  streamManager.closeAll();
-  process.exit(0);
+  console.log(`[serial_monitor] state file: ${getStateFilePath()}`);
+  app.run();
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
 
-console.log(`[serial_monitor] state file: ${STATE_FILE}`);
-app.run();
+const isEntrypoint = Boolean(
+  process.argv[1] &&
+    resolve(process.argv[1]).toLowerCase() === resolve(fileURLToPath(import.meta.url)).toLowerCase()
+);
+if (isEntrypoint) {
+  startSidecar().catch((err) => {
+    console.error('[serial_monitor] Sidecar failed to start:', err);
+    process.exit(1);
+  });
+}

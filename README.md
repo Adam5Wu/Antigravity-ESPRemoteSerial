@@ -23,8 +23,8 @@ Developing ESP8266 firmware with AI agents inside **Google Antigravity** (especi
 **Antigravity-ESPRemoteSerial** solves all three as a single integrated Antigravity plugin + PlatformIO helper suite:
 
 - **1. Remote Serial Flash Patch ([`tools/pio_hub4com_rfc2217.py`](tools/pio_hub4com_rfc2217.py))**: Drop-in PlatformIO `extra_scripts` post-hook (and `esptool.py` wrapper) that fixes all `hub4com` RFC2217 issues on the client side, flashes reliably up to **`2,000,000` baud** (~3.4× faster), and coordinates zero-drop port handoff + deferred `RTS` reset with the monitor broker so **100% of `74880`-baud ROM boot logs are captured from byte 0**.
-- **2. Cooperative Serial Broker & Agent Skill ([`tools/serial_monitor.py`](tools/serial_monitor.py) + [`skills/esp-remote-serial/SKILL.md`](skills/esp-remote-serial/SKILL.md))**: Detached per-board Windows daemon that owns the single `rfc2217://` or `COMx` connection at `74880` baud, fans live logs out over `127.0.0.1` to multiple Antigravity conversations + the UI simultaneously, provides `mark` / `tail --since-mark` checkpoints for agentic test loops, binds to `Antigravity.exe` via a Win32 `SYNCHRONIZE` handle for instant (<100ms) exit on IDE close, and auto-exits after `60s` idle.
-- **3. Serial Monitor Extension Panel ([`sidecars/monitor/`](sidecars/monitor/) + [`plugin.json`](plugin.json))**: Antigravity Auxiliary Side Pane terminal that attaches to agent-spawned brokers (or launches new ones), displays live `Flashing (esptool)` handoff status, renders ANSI / `ESP_LOGI`/`W`/`E` colors synced with Antigravity Light & Dark themes, supports target bookmarks/nicknames and one-click hardware `RTS` reboot, and releases its watch lease on tab close or collapse so `60s` broker idle shutdown continues to work.
+- **2. Cooperative Serial Broker & Agent Skill ([`tools/serial_monitor.py`](tools/serial_monitor.py) + [`skills/esp-remote-serial/SKILL.md`](skills/esp-remote-serial/SKILL.md))**: Detached per-board Windows daemon that owns the single `rfc2217://` or `COMx` connection at `74880` baud, stores invariant IPC state & locks in `<DATA_DIR>\runtime\` (immune to `TEMP`/`TMP` redirections), routes rolling UART logs to `<RamRoot>\plugins\serial-monitor\logs\` when `cached-ram-build` is active & idle (with automatic SSD failover to `<DATA_DIR>\logs\`), fans live logs out over `127.0.0.1` to multiple Antigravity conversations + the UI simultaneously, waits passively if spawned mid-upload, provides `mark` / `tail --since-mark` checkpoints for agentic test loops, binds to `Antigravity.exe` via a Win32 `SYNCHRONIZE` handle for instant (<100ms) exit on IDE close, and auto-exits after `60s` idle.
+- **3. Serial Monitor Extension Panel ([`sidecars/monitor/`](sidecars/monitor/) + [`plugin.json`](plugin.json))**: Antigravity Auxiliary Side Pane terminal that attaches to agent-spawned brokers (or launches new ones), displays live `Flashing (esptool)` handoff status, `· RAM` / `· SSD` / `· FILE` log storage tier telemetry, and `Unresponsive` broker recovery (`Stop`), renders ANSI / `ESP_LOGI`/`W`/`E` colors synced with Antigravity Light & Dark themes, supports target bookmarks/nicknames and one-click hardware `RTS` reboot, and releases its watch lease on tab close or collapse so `60s` broker idle shutdown continues to work.
 
 ---
 
@@ -36,7 +36,7 @@ flowchart LR
         UI["Serial Monitor Aux Pane\n(Sidecar + Web UI)"]
         A1["Agent Conversation A\n(serial_monitor.py watch / mark / tail)"]
         A2["Agent Conversation B\n(pio run -t upload via pio_hub4com_rfc2217.py)"]
-        B["serial_monitor.py (_broker)\n127.0.0.1 fan-out + %TEMP% rolling log\nUploadPortLease + Win32 IDE watchdog"]
+        B["serial_monitor.py (_broker)\n<DATA_DIR>\\runtime\\ IPC + RAMDisk/SSD log\nUploadPortLease + Win32 IDE watchdog"]
     end
 
     subgraph HW["Hardware Host (Remote LAN or Local USB)"]
@@ -94,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File .\Register-Plugin.ps1
 
 | UI Control | Behavior |
 | :--- | :--- |
-| **Target Chips** | Switch between active brokers and saved board bookmarks (`Green` = Streaming, `Amber` = Flashing / Paused, `Pulsing Amber` = Reconnecting, `Gray` = Saved / Idle). |
+| **Target Chips** | Switch between active brokers and saved board bookmarks (`Green` = Streaming, `Amber` = Flashing / Paused, `Pulsing Amber` = Reconnecting, `Red` = Unresponsive, `Gray` = Saved / Idle). |
 | **`+ Target` / Pencil (`✎`)** | Add or edit a `host:port @ baud` or `COMx` target bookmark and nickname (stored in `~/.gemini/antigravity/sidecar_data/serial-monitor/monitor/data/state.json`, which agents can also read to resolve board nicknames). |
 | **`Start` / `Attach` / `Detach`** | **Start** spawns a detached broker and attaches; **Attach** subscribes to an active broker; **Detach** drops the UI watch lease without stopping the broker. |
 | **`Reboot`** | Pulses serial `RTS` (`DTR=0`, `RTS=1` for `100ms` → `RTS=0`) directly over RFC2217/UART to boot cleanly into normal flash mode `(3,6)`. |
@@ -165,7 +165,9 @@ $port = "rfc2217://192.168.1.50:3030?ign_set_control"
 | `AGY_SERIAL_PORT` | Default `--port` when omitted on `serial_monitor.py` CLI | *(none)* |
 | `SERIAL_MONITOR_PYTHON` | Explicit Python `.exe` override for the UI sidecar | Auto-detected (`pio penv` / `uv` / `python`) |
 | `SERIAL_MONITOR_SCRIPT` | Explicit path to `serial_monitor.py` for the UI sidecar | Bundled `tools\serial_monitor.py` |
-| `SERIAL_MONITOR_STATE_DIR` | Directory for `mon_*.json` discovery & rolling `logs\` | `%TEMP%\agy_serial_monitor` |
+| `ANTIGRAVITY_APP_DATA_DIR` | Base Antigravity data root for `<DATA_DIR>\runtime\` IPC and `<DATA_DIR>\logs\` | `$HOME\.gemini\antigravity` |
+
+> **IPC & Log Storage Layout**: All broker discovery metadata (`mon_*.json`) and cross-process locks (`spawn_*.lock`, `upload_*.lock`) live strictly in `<DATA_DIR>\runtime\` (`$HOME\.gemini\antigravity\sidecar_data\serial-monitor\monitor\data\runtime\`). Rolling UART logs default to `<RamRoot>\plugins\serial-monitor\logs\` (telemetry suffix `· RAM`) when `cached-ram-build` is active and idle, automatically failing over to `<DATA_DIR>\logs\` (`· SSD`) if the RAMDisk is busy, dormant, or unmounted. If an upload lease fails to acquire, `pio_hub4com_rfc2217.py` fails fast with exit code `2` instead of risking a single-client `com2tcp-rfc2217` collision; conversely, a broker spawned mid-upload waits passively in `leased` state until the upload finishes.
 
 ---
 

@@ -2,7 +2,7 @@
  * Pure Node.js client for the bundled `tools/serial_monitor.py` broker daemon.
  *
  * Responsibilities:
- * - Discover running `_broker` daemons via `<TEMP>/agy_serial_monitor/mon_*.json` + TCP `ping`.
+ * - Discover running `_broker` daemons via `<DATA_DIR>/runtime/mon_*.json` + TCP `ping`.
  * - Spawn new brokers on demand via `serial_monitor.py ensure --port ... --baud ...`.
  * - Manage live TCP `subscribe` streams with a ring buffer (`seq` cursor) + long-poll wakeup,
  *   automatically closing the `subscribe` socket when no UI client has polled within 15s (or on
@@ -13,8 +13,8 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import net from 'node:net';
-import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -80,14 +80,53 @@ function discoverPythonExecutable() {
   return 'python';
 }
 
+export function resolveAppDataDir() {
+  const appDir = (process.env.ANTIGRAVITY_APP_DATA_DIR || '').trim();
+  if (appDir) return resolve(appDir);
+  return join(homedir(), '.gemini', 'antigravity');
+}
+
+export function resolveDataDir() {
+  const execDir = (process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || '').trim();
+  if (execDir) return resolve(execDir);
+  return join(resolveAppDataDir(), 'sidecar_data', 'serial-monitor', 'monitor', 'data');
+}
+
+export function resolveRuntimeDir() {
+  return join(resolveDataDir(), 'runtime');
+}
+
+export function buildCliChildEnv() {
+  const env = { ...process.env };
+  delete env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const trimmedAppData = (env.ANTIGRAVITY_APP_DATA_DIR || '').trim();
+  if (trimmedAppData) {
+    env.ANTIGRAVITY_APP_DATA_DIR = trimmedAppData;
+  } else {
+    delete env.ANTIGRAVITY_APP_DATA_DIR;
+    const dataDir = resolveDataDir();
+    const suffix = join('sidecar_data', 'serial-monitor', 'monitor', 'data');
+    const normData = dataDir.replace(/[\\/]+$/, '');
+    const normSuffix = suffix.replace(/[\\/]+$/, '');
+    if (normData.toLowerCase().endsWith(normSuffix.toLowerCase())) {
+      const root = normData.slice(0, normData.length - normSuffix.length).replace(/[\\/]+$/, '');
+      if (root) {
+        env.ANTIGRAVITY_APP_DATA_DIR = root;
+      }
+    }
+  }
+  return env;
+}
+
 export function resolveBrokerPaths({ probePython = false } = {}) {
   const scriptPath = process.env.SERIAL_MONITOR_SCRIPT || BUNDLED_SCRIPT_PATH;
-  const stateDir = process.env.SERIAL_MONITOR_STATE_DIR || join(tmpdir(), 'agy_serial_monitor');
+  const dataDir = resolveDataDir();
+  const runtimeDir = join(dataDir, 'runtime');
   const pythonExe = probePython
     ? discoverPythonExecutable()
     : process.env.SERIAL_MONITOR_PYTHON || cachedPythonExe || 'python';
 
-  return { pythonExe, scriptPath, stateDir };
+  return { pythonExe, scriptPath, dataDir, runtimeDir };
 }
 
 /**
@@ -277,32 +316,126 @@ export function sendCtrlRequest(ctrlHost, ctrlPort, payload, timeoutMs = 5000) {
   });
 }
 
+async function queryWin32ProcessStartFileTimeUtc(pid) {
+  const { pythonExe } = resolveBrokerPaths({ probePython: true });
+  // Stdlib-only Win32 GetProcessTimes probe (does NOT import serial_monitor.py or pyserial)
+  const pyCode = [
+    'import ctypes, sys',
+    'from ctypes import wintypes',
+    'class FT(ctypes.Structure):',
+    '    _fields_ = [("lo", wintypes.DWORD), ("hi", wintypes.DWORD)]',
+    'k = ctypes.windll.kernel32',
+    'k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]',
+    'k.OpenProcess.restype = wintypes.HANDLE',
+    'k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]',
+    'k.WaitForSingleObject.restype = wintypes.DWORD',
+    'k.GetProcessTimes.argtypes = [wintypes.HANDLE, ctypes.POINTER(FT), ctypes.POINTER(FT), ctypes.POINTER(FT), ctypes.POINTER(FT)]',
+    'k.GetProcessTimes.restype = wintypes.BOOL',
+    'k.CloseHandle.argtypes = [wintypes.HANDLE]',
+    'k.CloseHandle.restype = wintypes.BOOL',
+    'h = k.OpenProcess(0x101000, False, int(sys.argv[1]))',
+    'if not h: sys.exit(0)',
+    'try:',
+    '    if k.WaitForSingleObject(h, 0) == 0: sys.exit(0)',
+    '    ct, et, kt, ut = FT(), FT(), FT(), FT()',
+    '    if k.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):',
+    '        print((int(ct.hi) << 32) | int(ct.lo))',
+    'finally:',
+    '    k.CloseHandle(h)',
+  ].join('\n');
+
+  const pyRes = await new Promise((res) => {
+    execFile(
+      pythonExe,
+      ['-c', pyCode, String(pid)],
+      { windowsHide: true, timeout: 3000, env: buildCliChildEnv() },
+      (err, stdout) => {
+        if (err) res(null);
+        else res(String(stdout || '').trim());
+      }
+    );
+  });
+  if (pyRes !== null) {
+    return pyRes || null;
+  }
+
+  // Fallback to PowerShell .NET Process.StartTime.ToFileTimeUtc() when pythonExe fails to spawn
+  const psScript = `try { $p = [System.Diagnostics.Process]::GetProcessById(${Number(pid)}); if (-not $p.HasExited) { $p.StartTime.ToFileTimeUtc().ToString() } } catch {}`;
+  const psRes = await new Promise((res) => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      { windowsHide: true, timeout: 4000 },
+      (err, stdout) => {
+        if (err) res(null);
+        else res(String(stdout || '').trim() || null);
+      }
+    );
+  });
+  return psRes;
+}
+
+async function checkBrokerProcessAlive(raw) {
+  const pid = Number(raw?.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    if (err?.code === 'ESRCH') return false;
+  }
+  if (process.platform !== 'win32') {
+    return true;
+  }
+  const expectedFt = raw?.startFileTimeUtc ? String(raw.startFileTimeUtc).trim() : '';
+  if (!expectedFt) {
+    return false;
+  }
+  const actualFt = await queryWin32ProcessStartFileTimeUtc(pid);
+  return Boolean(actualFt) && actualFt === expectedFt;
+}
+
 /**
- * Scan `<TEMP>/agy_serial_monitor/mon_*.json` and ping all active brokers in parallel.
+ * Scan `<DATA_DIR>/runtime/mon_*.json` and ping all active brokers in parallel.
+ * Live brokers that fail `ping` are preserved as `state: 'unresponsive'`.
  */
 export async function listActiveBrokers() {
-  const { stateDir } = resolveBrokerPaths();
-  if (!existsSync(stateDir)) return [];
+  const { runtimeDir } = resolveBrokerPaths();
+  if (!existsSync(runtimeDir)) return [];
 
   let entries = [];
   try {
-    entries = readdirSync(stateDir).filter((name) => name.startsWith('mon_') && name.endsWith('.json'));
+    entries = readdirSync(runtimeDir).filter((name) => name.startsWith('mon_') && name.endsWith('.json'));
   } catch {
     return [];
   }
 
   const probes = entries.map(async (name) => {
-    const fpath = join(stateDir, name);
+    const fpath = join(runtimeDir, name);
     try {
       const raw = JSON.parse(readFileSync(fpath, 'utf-8'));
       if (!raw?.ctrl_host || !raw?.ctrl_port) return null;
-      const resp = await sendCtrlRequest(raw.ctrl_host, Number(raw.ctrl_port), { cmd: 'ping' }, 350);
-      if (!resp?.ok) return null;
-      return {
-        ...raw,
-        ...resp,
-        state_file: fpath,
-      };
+      try {
+        const resp = await sendCtrlRequest(raw.ctrl_host, Number(raw.ctrl_port), { cmd: 'ping' }, 350);
+        if (resp?.ok) {
+          return {
+            ...raw,
+            ...resp,
+            unresponsive: false,
+            state_file: fpath,
+          };
+        }
+      } catch {
+        // Ping failed/timed out; fall through to liveness verification
+      }
+      if (await checkBrokerProcessAlive(raw)) {
+        return {
+          ...raw,
+          state: 'unresponsive',
+          unresponsive: true,
+          state_file: fpath,
+        };
+      }
+      return null;
     } catch {
       return null;
     }
@@ -335,26 +468,26 @@ export async function ensureBroker({ portUrl, baud = DEFAULT_BAUD }) {
 
   const args = [scriptPath, 'ensure', '--port', portUrl, '--baud', String(baud)];
 
-  const stdout = await new Promise((resolve, reject) => {
+  const stdout = await new Promise((resolvePromise, rejectPromise) => {
     execFile(
       pythonExe,
       args,
-      { windowsHide: true, timeout: 15_000, maxBuffer: 2 * 1024 * 1024 },
+      { windowsHide: true, timeout: 15_000, maxBuffer: 2 * 1024 * 1024, env: buildCliChildEnv() },
       (err, out, stderr) => {
         if (err) {
           const detail = (stderr || out || err.message || '').toString().trim();
           if (/No module named ['"]serial['"]/i.test(detail)) {
-            reject(
+            rejectPromise(
               new Error(
                 `Python (${pythonExe}) is missing 'pyserial'. Install it ('pip install pyserial') or set SERIAL_MONITOR_PYTHON.`
               )
             );
             return;
           }
-          reject(new Error(`Failed to start serial broker: ${detail}`));
+          rejectPromise(new Error(`Failed to start serial broker: ${detail}`));
           return;
         }
-        resolve(out);
+        resolvePromise(out);
       }
     );
   });
@@ -405,7 +538,7 @@ let nextSessionCounter = 1;
 /**
  * Live `subscribe` stream session to a single `serial_monitor.py` broker.
  */
-class StreamSession {
+export class StreamSession {
   constructor({ targetKey, portUrl, baud }) {
     this.sessionId = `s${Date.now().toString(36)}_${nextSessionCounter++}`;
     this.targetKey = targetKey;
@@ -505,6 +638,8 @@ class StreamSession {
       prev.state !== latest.state ||
       prev.baud !== latest.baud ||
       prev.watcher_count !== latest.watcher_count ||
+      prev.log_storage !== latest.log_storage ||
+      prev.log_file !== latest.log_file ||
       prevLeasePid !== nextLeasePid;
 
     this.brokerInfo = latest;
@@ -632,6 +767,14 @@ class StreamSession {
             this._firstAttach = false;
             this.state = 'attached';
             this.lastError = null;
+            if (this.brokerInfo) {
+              this.brokerInfo = {
+                ...this.brokerInfo,
+                ...(ack.state ? { state: ack.state } : {}),
+                ...(ack.log_file ? { log_file: ack.log_file } : {}),
+                ...(ack.log_storage ? { log_storage: ack.log_storage } : {}),
+              };
+            }
             this.scheduleStatusRefresh(20);
             this._bumpState();
           } catch (err) {
@@ -982,12 +1125,52 @@ export class BrokerStreamManager {
       if (session) {
         session.markIntentionalStop();
       }
-      const resp = await sendCtrlRequest(ctrlHost, ctrlPort, { cmd: 'stop' }, 5000);
+      let resp = null;
+      const isUnresponsive = Boolean(broker.unresponsive || broker.state === 'unresponsive');
+      if (!isUnresponsive) {
+        try {
+          resp = await sendCtrlRequest(ctrlHost, ctrlPort, { cmd: 'stop' }, 1500);
+        } catch {
+          resp = null;
+        }
+      }
+      if (!resp?.ok) {
+        const { pythonExe, scriptPath } = resolveBrokerPaths({ probePython: true });
+        try {
+          await new Promise((resolveStop, rejectStop) => {
+            execFile(
+              pythonExe,
+              [scriptPath, 'stop', '--port', key],
+              { windowsHide: true, timeout: 10_000, env: buildCliChildEnv() },
+              (err, stdout, stderr) => {
+                if (err) {
+                  const detail = (stderr || stdout || err.message || '').toString().trim();
+                  rejectStop(new Error(`Failed to stop unresponsive serial broker: ${detail}`));
+                  return;
+                }
+                resolveStop();
+              }
+            );
+          });
+          resp = { ok: true, state: 'stopped', fallback: true };
+        } catch (err) {
+          const stillActive = await findActiveBroker(key);
+          if (!stillActive) {
+            resp = { ok: true, state: 'stopped', fallback: true };
+          } else {
+            throw err;
+          }
+        }
+      }
       if (session) {
         session.destroy();
         this.sessions.delete(key);
       }
       return resp;
+    }
+
+    if (broker.unresponsive || broker.state === 'unresponsive') {
+      throw new Error(`Broker for '${key}' is unresponsive; click Stop to terminate and clean up`);
     }
 
     if (action === 'reboot') {

@@ -5,8 +5,10 @@ Cooperative multi-client ESP8266 serial monitor broker & watcher for RFC2217 (hu
 Architecture:
 - Detached per-port Broker (`_broker` internal mode, auto-spawned on demand):
   - Owns the single exclusive `rfc2217://` (or `COMx`) serial connection at `74880` baud.
-  - Streams timestamped lines to a shared rolling log in `%TEMP%\\agy_serial_monitor\\logs\\`
-    and fans them out in real time over `127.0.0.1` to any number of `watch` subscribers
+  - Persists invariant IPC metadata & locks (`mon_*.json`, `spawn_*.lock`, `upload_*.lock`) in
+    `<DATA_DIR>\\runtime\\` and streams timestamped lines to a shared rolling log in `<DATA_DIR>\\logs\\`
+    (or `<RamRoot>\\plugins\\serial-monitor\\logs\\` when `cached-ram-build` is active & idle),
+    fanning them out in real time over `127.0.0.1` to any number of `watch` subscribers
     across multiple Antigravity conversations, subagents, or the Serial Monitor side panel.
   - Binds its lifetime to the parent Antigravity IDE process (`Antigravity.exe` / `language_server*.exe`)
     via a Win32 `SYNCHRONIZE` kernel handle so closing the IDE shuts down the broker immediately (<100ms).
@@ -33,13 +35,14 @@ import ctypes
 from ctypes import wintypes
 import datetime as dt
 import hashlib
+import http.client
 import json
 import msvcrt
 import os
+import re
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
@@ -47,18 +50,45 @@ from urllib.parse import urlsplit
 import serial
 
 
-STATE_DIR = os.environ.get("SERIAL_MONITOR_STATE_DIR") or os.path.join(tempfile.gettempdir(), "agy_serial_monitor")
-LOG_DIR = os.path.join(STATE_DIR, "logs")
 DEFAULT_BAUD = 74880
 DEFAULT_IDLE_TIMEOUT = 60.0
 DEFAULT_PAUSE_TIMEOUT = 300.0
 MAX_LOG_BYTES = 16 * 1024 * 1024  # 16 MB rolling cap
 BROKER_STOP_SENTINEL = "=== [BROKER_STOPPED] ==="
+_WIN_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 
 
 # ---------------------------------------------------------------------------
-# Path, Lock, and Win32 Process Helpers
+# Path, Lock, RAMDisk, and Win32 Process Helpers
 # ---------------------------------------------------------------------------
+
+def resolve_app_data_dir() -> str:
+    env_val = (os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip()
+    if env_val:
+        return os.path.abspath(env_val)
+    return os.path.join(os.path.expanduser("~"), ".gemini", "antigravity")
+
+
+def resolve_data_dir() -> str:
+    # CLI strictly resolves from ANTIGRAVITY_APP_DATA_DIR -> ~/.gemini/antigravity;
+    # NEVER read ANTIGRAVITY_EXECUTABLE_DATA_DIR (prevents cross-plugin env leakage).
+    return os.path.join(resolve_app_data_dir(), "sidecar_data", "serial-monitor", "monitor", "data")
+
+
+def resolve_runtime_dir() -> str:
+    return os.path.join(resolve_data_dir(), "runtime")
+
+
+def resolve_ssd_log_dir() -> str:
+    return os.path.join(resolve_data_dir(), "logs")
+
 
 def canonical_target_key(port_spec: str) -> str:
     """Normalize a serial port or RFC2217 URL so query flags map to the same physical target."""
@@ -77,24 +107,214 @@ def _key_digest(target_key: str) -> str:
 
 
 def state_file_for_key(target_key: str) -> str:
-    os.makedirs(STATE_DIR, exist_ok=True)
-    return os.path.join(STATE_DIR, f"mon_{_key_digest(target_key)}.json")
+    rdir = resolve_runtime_dir()
+    os.makedirs(rdir, exist_ok=True)
+    return os.path.join(rdir, f"mon_{_key_digest(target_key)}.json")
 
 
 def spawn_lock_file_for_key(target_key: str) -> str:
-    os.makedirs(STATE_DIR, exist_ok=True)
-    return os.path.join(STATE_DIR, f"spawn_{_key_digest(target_key)}.lock")
+    rdir = resolve_runtime_dir()
+    os.makedirs(rdir, exist_ok=True)
+    return os.path.join(rdir, f"spawn_{_key_digest(target_key)}.lock")
 
 
 def upload_lock_file_for_key(target_key: str) -> str:
-    os.makedirs(STATE_DIR, exist_ok=True)
-    return os.path.join(STATE_DIR, f"upload_{_key_digest(target_key)}.lock")
+    rdir = resolve_runtime_dir()
+    os.makedirs(rdir, exist_ok=True)
+    return os.path.join(rdir, f"upload_{_key_digest(target_key)}.lock")
+
+
+def _log_filename_for_key(target_key: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", target_key).strip("_") or "target"
+    return f"{safe}_{_key_digest(target_key)[:8]}.log"
 
 
 def default_log_file_for_key(target_key: str) -> str:
-    os.makedirs(LOG_DIR, exist_ok=True)
-    safe = target_key.replace("://", "_").replace(":", "_").replace("/", "_").replace("\\", "_")
-    return os.path.join(LOG_DIR, f"{safe}_{_key_digest(target_key)[:8]}.log")
+    ldir = resolve_ssd_log_dir()
+    os.makedirs(ldir, exist_ok=True)
+    return os.path.join(ldir, _log_filename_for_key(target_key))
+
+
+def _parse_valid_root_subfolder(raw_sub: object) -> list[str] | None:
+    if raw_sub is None or raw_sub == "":
+        return []
+    if not isinstance(raw_sub, str):
+        return None
+    norm = raw_sub.replace("/", "\\")
+    segments: list[str] = []
+    for seg in norm.split("\\"):
+        if seg == "":
+            continue
+        if seg in (".", ".."):
+            return None
+        if any(ch.isspace() for ch in seg):
+            return None
+        if any(ord(ch) < 32 for ch in seg):
+            return None
+        if any(ch in '<>:"|?*' for ch in seg):
+            return None
+        if seg.endswith("."):
+            return None
+        base = seg.split(".", 1)[0].upper()
+        if base in _WIN_RESERVED_NAMES:
+            return None
+        segments.append(seg)
+    return segments
+
+
+def _extract_valid_crb_plugin_root_parts(cfg: object) -> tuple[str, list[str]] | None:
+    if not isinstance(cfg, dict):
+        return None
+    if cfg.get("state") != "active":
+        return None
+    if cfg.get("pendingJob") is not None:
+        return None
+    vol = cfg.get("volume")
+    if not isinstance(vol, dict):
+        return None
+    drive_letter = vol.get("driveLetter")
+    if not isinstance(drive_letter, str) or not re.fullmatch(r"[A-Za-z]", drive_letter):
+        return None
+    drive_upper = drive_letter.upper()
+    if drive_upper == "C":
+        return None
+    build = cfg.get("build")
+    if build is None:
+        build = {}
+    if not isinstance(build, dict):
+        return None
+    segments = _parse_valid_root_subfolder(build.get("rootSubfolder"))
+    if segments is None:
+        return None
+    return drive_upper, segments
+
+
+def resolve_ramdisk_plugin_root(drive_root_fn=None) -> str | None:
+    if drive_root_fn is None:
+        drive_root_fn = lambda letter: f"{letter.upper()}:\\"
+    crb_config = os.path.join(
+        resolve_app_data_dir(),
+        "sidecar_data",
+        "cached-ram-build",
+        "manager",
+        "data",
+        "config.json",
+    )
+    if not os.path.isfile(crb_config):
+        return None
+    try:
+        with open(crb_config, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except Exception:
+        return None
+
+    parsed = _extract_valid_crb_plugin_root_parts(cfg)
+    if parsed is None:
+        return None
+    drive_upper, segments = parsed
+
+    try:
+        drive_root = drive_root_fn(drive_upper)
+    except Exception:
+        return None
+    if not drive_root or not os.path.isdir(drive_root):
+        return None
+
+    ram_root = os.path.join(drive_root, *segments) if segments else drive_root
+    plugin_root = os.path.join(ram_root, "plugins", "serial-monitor")
+    try:
+        os.makedirs(os.path.join(plugin_root, "logs"), exist_ok=True)
+        os.makedirs(os.path.join(plugin_root, ".locks"), exist_ok=True)
+    except OSError:
+        return None
+    return plugin_root
+
+
+def resolve_default_log_target(target_key: str, log_file: str | None = None) -> tuple[str, str, str | None]:
+    if log_file:
+        return os.path.abspath(log_file), "custom", None
+    filename = _log_filename_for_key(target_key)
+    plugin_root = resolve_ramdisk_plugin_root()
+    if plugin_root:
+        return os.path.join(plugin_root, "logs", filename), "ramdisk", plugin_root
+    return os.path.join(resolve_ssd_log_dir(), filename), "ssd", None
+
+
+def _verify_ramdisk_still_eligible(ram_plugin_root: str) -> bool:
+    crb_config = os.path.join(
+        resolve_app_data_dir(),
+        "sidecar_data",
+        "cached-ram-build",
+        "manager",
+        "data",
+        "config.json",
+    )
+    drive_part = os.path.splitdrive(os.path.abspath(ram_plugin_root))[0].rstrip(":").upper()
+    is_test_c_override = drive_part == "C"
+    if not os.path.isfile(crb_config):
+        return is_test_c_override
+    try:
+        with open(crb_config, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except Exception:
+        return False
+    parsed = _extract_valid_crb_plugin_root_parts(cfg)
+    if parsed is None:
+        return False
+    drive_upper, segments = parsed
+    if not is_test_c_override:
+        expected_root = os.path.join(f"{drive_upper}:\\", *segments) if segments else f"{drive_upper}:\\"
+        expected_plugin_root = os.path.join(expected_root, "plugins", "serial-monitor")
+        if os.path.normcase(os.path.abspath(expected_plugin_root)) != os.path.normcase(
+            os.path.abspath(ram_plugin_root)
+        ):
+            return False
+    return True
+
+
+def notify_cached_ram_build(async_fire: bool = True) -> None:
+    runtime_path = os.path.join(
+        resolve_app_data_dir(),
+        "sidecar_data",
+        "cached-ram-build",
+        "manager",
+        "data",
+        "runtime.json",
+    )
+
+    def _send() -> None:
+        try:
+            if not os.path.isfile(runtime_path):
+                return
+            with open(runtime_path, "r", encoding="utf-8") as fh:
+                rt = json.load(fh)
+            port = int(rt.get("port", 0))
+            token = str(rt.get("token") or "").strip()
+            if not (1 <= port <= 65535) or not token:
+                return
+            body = json.dumps({"event": "plugin-lock-change", "plugin": "serial-monitor"}).encode("utf-8")
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.2)
+            try:
+                conn.request(
+                    "POST",
+                    "/ipc/notify",
+                    body=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {token}",
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    if async_fire:
+        threading.Thread(target=_send, daemon=True).start()
+    else:
+        _send()
 
 
 def now_ts() -> str:
@@ -153,6 +373,134 @@ class FileLock:
         self.release()
 
 
+class _FILETIME(ctypes.Structure):
+    _fields_ = [
+        ("dwLowDateTime", wintypes.DWORD),
+        ("dwHighDateTime", wintypes.DWORD),
+    ]
+
+
+def _kernel32():
+    k32 = ctypes.windll.kernel32
+    if not getattr(k32, "_agy_configured", False):
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.GetCurrentProcess.argtypes = []
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+        ]
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateProcess.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32._agy_configured = True
+    return k32
+
+
+def _read_handle_start_filetime_utc(k32, handle: int) -> str | None:
+    ct = _FILETIME()
+    et = _FILETIME()
+    kt = _FILETIME()
+    ut = _FILETIME()
+    if not k32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+        return None
+    ticks = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+    return str(ticks)
+
+
+def get_process_start_filetime_utc(pid: int | None = None) -> str | None:
+    """Return Win32 GetProcessTimes creation timestamp as an exact decimal-string FILETIME, or None if dead."""
+    if os.name != "nt":
+        return None
+    k32 = _kernel32()
+    if pid is None:
+        return _read_handle_start_filetime_utc(k32, k32.GetCurrentProcess())
+    if int(pid) <= 0:
+        return None
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    SYNCHRONIZE = 0x00100000
+    handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
+    if not handle:
+        return None
+    try:
+        if k32.WaitForSingleObject(handle, 0) == 0:
+            return None
+        return _read_handle_start_filetime_utc(k32, handle)
+    finally:
+        k32.CloseHandle(handle)
+
+
+def is_verified_process_alive(pid: int, expected_start_ft: str | None) -> bool:
+    """Return True iff `pid` is currently running and matches non-empty `expected_start_ft` on Windows."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid_int, 0)
+            return True
+        except OSError:
+            return False
+    expected = str(expected_start_ft).strip() if expected_start_ft is not None else ""
+    if not expected:
+        return False
+    actual = get_process_start_filetime_utc(pid_int)
+    return actual is not None and actual == expected
+
+
+def terminate_verified_process(pid: int, expected_start_ft: str | None, wait_sec: float = 2.0) -> bool:
+    """
+    Zero-TOCTOU termination: open ONE handle with QUERY | TERMINATE | SYNCHRONIZE,
+    verify GetProcessTimes on that exact handle against non-empty `expected_start_ft`, then TerminateProcess.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    expected = str(expected_start_ft).strip() if expected_start_ft is not None else ""
+    if not expected:
+        return False
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_TERMINATE = 0x0001
+    SYNCHRONIZE = 0x00100000
+    k32 = _kernel32()
+    handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, False, pid_int)
+    if not handle:
+        return False
+    try:
+        if k32.WaitForSingleObject(handle, 0) == 0:
+            return True
+        actual = _read_handle_start_filetime_utc(k32, handle)
+        if actual is None or actual != expected:
+            return False
+        k32.TerminateProcess(handle, 1)
+        rc = k32.WaitForSingleObject(handle, max(0, int(wait_sec * 1000)))
+        return rc == 0
+    finally:
+        k32.CloseHandle(handle)
+
+
 def find_antigravity_host_process() -> tuple[int | None, str | None]:
     """
     Walk the Win32 ancestor chain of the current process to locate the owning Antigravity IDE/LS process.
@@ -177,9 +525,9 @@ def find_antigravity_host_process() -> tuple[int | None, str | None]:
                 ("szExeFile", wintypes.WCHAR * 260),
             ]
 
-        k32 = ctypes.windll.kernel32
+        k32 = _kernel32()
         snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        if snap == wintypes.HANDLE(-1).value:
+        if not snap or snap == wintypes.HANDLE(-1).value:
             return None, None
         try:
             procs: dict[int, tuple[int, str]] = {}
@@ -221,10 +569,8 @@ def open_process_synchronize_handle(pid: int) -> int | None:
     if os.name != "nt" or pid <= 0:
         return None
     SYNCHRONIZE = 0x00100000
-    k32 = ctypes.windll.kernel32
-    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k32.OpenProcess.restype = wintypes.HANDLE
-    handle = k32.OpenProcess(SYNCHRONIZE, False, pid)
+    k32 = _kernel32()
+    handle = k32.OpenProcess(SYNCHRONIZE, False, int(pid))
     if not handle:
         return None
     # Check if already signaled (WAIT_OBJECT_0 == 0)
@@ -286,34 +632,115 @@ def send_ctrl_request(ctrl_host: str, ctrl_port: int, payload: dict, timeout: fl
     return json.loads(raw) if raw else {"ok": False, "error": "empty response"}
 
 
+def _cleanup_stale_state_file(fpath: str, info: dict | None = None) -> None:
+    try:
+        os.remove(fpath)
+    except OSError:
+        pass
+    if isinstance(info, dict):
+        ram_lock = info.get("ram_lock_file")
+        if isinstance(ram_lock, str) and ram_lock:
+            try:
+                if os.path.isfile(ram_lock):
+                    os.remove(ram_lock)
+            except OSError:
+                pass
+
+
 def list_active_monitors(cleanup_stale: bool = True) -> list[dict]:
-    if not os.path.isdir(STATE_DIR):
+    runtime_dir = resolve_runtime_dir()
+    if not os.path.isdir(runtime_dir):
         return []
     active = []
-    for name in sorted(os.listdir(STATE_DIR)):
+    for name in sorted(os.listdir(runtime_dir)):
         if not (name.startswith("mon_") and name.endswith(".json")):
             continue
-        fpath = os.path.join(STATE_DIR, name)
+        fpath = os.path.join(runtime_dir, name)
+        info = None
         try:
             with open(fpath, "r", encoding="utf-8") as fh:
                 info = json.load(fh)
+            if not isinstance(info, dict):
+                if cleanup_stale:
+                    _cleanup_stale_state_file(fpath)
+                continue
+        except Exception:
+            if cleanup_stale:
+                _cleanup_stale_state_file(fpath)
+            continue
+
+        try:
             resp = send_ctrl_request(info["ctrl_host"], int(info["ctrl_port"]), {"cmd": "ping"}, timeout=0.35)
             if resp.get("ok"):
                 info.update(resp)
                 info["state_file"] = fpath
+                info["unresponsive"] = False
                 active.append(info)
-            elif cleanup_stale:
-                try:
-                    os.remove(fpath)
-                except OSError:
-                    pass
+                continue
         except Exception:
-            if cleanup_stale:
+            pass
+
+        # Ping failed/timed out: preserve state if the verified (pid, startFileTimeUtc) process is still alive
+        pid = info.get("pid")
+        start_ft = info.get("startFileTimeUtc")
+        if is_verified_process_alive(pid, start_ft):
+            info["state_file"] = fpath
+            info["state"] = "unresponsive"
+            info["unresponsive"] = True
+            active.append(info)
+        elif cleanup_stale:
+            _cleanup_stale_state_file(fpath, info)
+    return active
+
+
+def stop_monitor_entry(mon: dict) -> bool:
+    """
+    Stop a broker cleanly via TCP `stop`, falling back to zero-TOCTOU verified termination
+    plus state/RAMDisk lock cleanup if the broker is unresponsive or refuses to exit.
+    """
+    pid = mon.get("pid")
+    start_ft = mon.get("startFileTimeUtc")
+    ctrl_host = mon.get("ctrl_host")
+    ctrl_port = mon.get("ctrl_port")
+    state_file = mon.get("state_file") or (state_file_for_key(mon["target_key"]) if mon.get("target_key") else None)
+    ram_lock_file = mon.get("ram_lock_file")
+
+    if not mon.get("unresponsive") and ctrl_host and ctrl_port:
+        try:
+            send_ctrl_request(ctrl_host, int(ctrl_port), {"cmd": "stop"}, timeout=1.5)
+        except Exception:
+            pass
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if not is_verified_process_alive(pid, start_ft):
+                break
+            time.sleep(0.05)
+
+    terminated = True
+    if is_verified_process_alive(pid, start_ft):
+        terminated = terminate_verified_process(pid, start_ft, wait_sec=2.0)
+
+    if not is_verified_process_alive(pid, start_ft):
+        if state_file and os.path.isfile(state_file):
+            try:
+                with open(state_file, "r", encoding="utf-8") as fh:
+                    cur = json.load(fh)
+                if cur.get("pid") == pid:
+                    os.remove(state_file)
+            except Exception:
                 try:
-                    os.remove(fpath)
+                    os.remove(state_file)
                 except OSError:
                     pass
-    return active
+        if isinstance(ram_lock_file, str) and ram_lock_file:
+            try:
+                if os.path.isfile(ram_lock_file):
+                    os.remove(ram_lock_file)
+            except OSError:
+                pass
+        notify_cached_ram_build(async_fire=False)
+        return True
+    return terminated
 
 
 def resolve_running_monitor(port_spec: str | None) -> dict:
@@ -355,7 +782,7 @@ def ensure_broker(
                 return mon
 
         host_pid, host_name = find_antigravity_host_process()
-        resolved_log = os.path.abspath(log_file) if log_file else default_log_file_for_key(key)
+        resolved_log, log_storage, ram_plugin_root = resolve_default_log_target(key, log_file=log_file)
 
         cmd = [
             sys.executable,
@@ -369,7 +796,11 @@ def ensure_broker(
             str(idle_timeout),
             "--log",
             resolved_log,
+            "--log-storage",
+            log_storage,
         ]
+        if ram_plugin_root:
+            cmd.extend(["--ram-plugin-root", ram_plugin_root])
         if truncate:
             cmd.append("--truncate")
         if host_pid:
@@ -450,14 +881,21 @@ class SerialBrokerDaemon:
         truncate: bool = False,
         host_pid: int | None = None,
         host_name: str | None = None,
+        log_storage: str = "ssd",
+        ram_plugin_root: str | None = None,
     ):
         self.port_url = port_url
         self.target_key = canonical_target_key(port_url)
         self.baud = baud
         self.log_file = os.path.abspath(log_file)
+        self.log_storage = log_storage if log_storage in ("ramdisk", "ssd", "custom") else "ssd"
+        self.ram_plugin_root = os.path.abspath(ram_plugin_root) if ram_plugin_root else None
+        self._truncate = bool(truncate)
         self.idle_timeout = idle_timeout
         self.host_pid = host_pid
         self.host_name = host_name
+        self._start_ft = get_process_start_filetime_utc(None)
+        self._ram_lock_file: str | None = None
 
         self._lock = threading.Lock()
         self._wake_evt = threading.Event()
@@ -485,22 +923,148 @@ class SerialBrokerDaemon:
         self._last_mark_label = ""
         self._started_iso = dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
-        os.makedirs(os.path.dirname(self.log_file) or ".", exist_ok=True)
-        if not truncate and os.path.isfile(self.log_file) and os.path.getsize(self.log_file) > MAX_LOG_BYTES:
-            bak = self.log_file + ".1"
+        self._log_fh = None
+        self._log_lock = threading.Lock()
+        self._ctrl_sock: socket.socket | None = None
+        self.ctrl_host = "127.0.0.1"
+        self.ctrl_port = 0
+        self.state_file = state_file_for_key(self.target_key)
+
+    @staticmethod
+    def _open_log_handle(path: str, truncate: bool):
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        if not truncate and os.path.isfile(path) and os.path.getsize(path) > MAX_LOG_BYTES:
+            bak = path + ".1"
             try:
-                os.replace(self.log_file, bak)
+                os.replace(path, bak)
             except OSError:
                 pass
         mode = "w" if truncate else "a"
-        self._log_fh = open(self.log_file, mode, encoding="utf-8", buffering=1)
-        self._log_lock = threading.Lock()
+        return open(path, mode, encoding="utf-8", buffering=1)
 
-        self._ctrl_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._ctrl_sock.bind(("127.0.0.1", 0))
-        self._ctrl_sock.listen(16)
-        self.ctrl_host, self.ctrl_port = self._ctrl_sock.getsockname()
-        self.state_file = state_file_for_key(self.target_key)
+    @staticmethod
+    def _sweep_dead_ram_locks(locks_dir: str) -> None:
+        if not os.path.isdir(locks_dir):
+            return
+        for fname in sorted(os.listdir(locks_dir)):
+            if not fname.endswith(".json"):
+                continue
+            fpath = os.path.join(locks_dir, fname)
+            pid = None
+            start_ft = None
+            try:
+                with open(fpath, "r", encoding="utf-8") as fh:
+                    obj = json.load(fh)
+                if isinstance(obj, dict):
+                    pid = obj.get("pid")
+                    start_ft = obj.get("startFileTimeUtc")
+            except Exception:
+                m = re.match(r"^(\d+)-(\d+)\.json$", fname)
+                if m:
+                    pid = int(m.group(1))
+                    start_ft = m.group(2)
+            if not is_verified_process_alive(pid, start_ft):
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+
+    def _open_initial_log_and_lock(self) -> None:
+        if self.log_storage == "ramdisk":
+            plugin_root = self.ram_plugin_root or os.path.dirname(os.path.dirname(self.log_file))
+            self.ram_plugin_root = plugin_root
+            locks_dir = os.path.join(plugin_root, ".locks")
+            lock_path = None
+            try:
+                os.makedirs(locks_dir, exist_ok=True)
+                self._sweep_dead_ram_locks(locks_dir)
+                start_ft = self._start_ft or "0"
+                lock_path = os.path.join(locks_dir, f"{os.getpid()}-{start_ft}.json")
+                lock_data = {
+                    "pid": os.getpid(),
+                    "startFileTimeUtc": start_ft,
+                    "plugin": "serial-monitor",
+                    "kind": "serial-broker",
+                    "reason": self.target_key,
+                    "startedAt": self._started_iso,
+                }
+                tmp_lock = lock_path + f".tmp.{os.getpid()}.{threading.get_ident()}"
+                with open(tmp_lock, "w", encoding="utf-8") as fh:
+                    json.dump(lock_data, fh, indent=2)
+                os.replace(tmp_lock, lock_path)
+
+                if not _verify_ramdisk_still_eligible(plugin_root):
+                    try:
+                        os.remove(lock_path)
+                    except OSError:
+                        pass
+                    self.log_file = default_log_file_for_key(self.target_key)
+                    self.log_storage = "ssd"
+                    self.ram_plugin_root = None
+                else:
+                    self._log_fh = self._open_log_handle(self.log_file, self._truncate)
+                    self._ram_lock_file = lock_path
+                    notify_cached_ram_build(async_fire=True)
+                    return
+            except OSError:
+                if lock_path and os.path.isfile(lock_path):
+                    try:
+                        os.remove(lock_path)
+                    except OSError:
+                        pass
+                self.log_file = default_log_file_for_key(self.target_key)
+                self.log_storage = "ssd"
+                self.ram_plugin_root = None
+
+        try:
+            self._log_fh = self._open_log_handle(self.log_file, self._truncate)
+        except OSError:
+            self._log_fh = None
+
+    def _failover_to_ssd_locked(self) -> tuple[str | None, bool]:
+        """Must be called with `self._log_lock` held. Preserves `_log_lock -> _lock` hierarchy."""
+        if self.log_storage != "ramdisk":
+            return None, False
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except OSError:
+                pass
+            self._log_fh = None
+        if self._ram_lock_file:
+            try:
+                if os.path.isfile(self._ram_lock_file):
+                    os.remove(self._ram_lock_file)
+            except OSError:
+                pass
+            self._ram_lock_file = None
+        self.ram_plugin_root = None
+
+        ssd_path = default_log_file_for_key(self.target_key)
+        try:
+            self._log_fh = self._open_log_handle(ssd_path, False)
+        except OSError:
+            self._log_fh = None
+
+        self.log_file = ssd_path
+        self.log_storage = "ssd"
+        with self._lock:
+            self._marks.clear()
+            self._last_mark_offset = 0
+            self._last_mark_label = ""
+            try:
+                self._write_state_file()
+            except OSError:
+                pass
+
+        notice = f"[{now_ts()}] === [MONITOR] RAMDisk log unavailable; failed over to SSD log ({ssd_path}) ===\n"
+        if self._log_fh is not None:
+            try:
+                self._log_fh.write(notice)
+                self._log_fh.flush()
+            except (OSError, ValueError):
+                pass
+        return notice, True
 
     def _touch_activity(self) -> None:
         with self._lock:
@@ -521,24 +1085,44 @@ class SerialBrokerDaemon:
                 self._last_activity_mono = time.monotonic()
 
     def _write_log_and_fanout(self, formatted_line: str, is_device_line: bool = False) -> int:
+        failover_line: str | None = None
+        did_failover = False
+        offset = 0
         with self._log_lock:
-            if self._log_fh.tell() > MAX_LOG_BYTES:
-                self._log_fh.close()
-                bak = self.log_file + ".1"
+            if self._log_fh is not None:
                 try:
-                    os.replace(self.log_file, bak)
-                except OSError:
-                    pass
-                self._log_fh = open(self.log_file, "w", encoding="utf-8", buffering=1)
-                with self._lock:
-                    self._marks.clear()
-                    self._last_mark_offset = 0
-            self._log_fh.write(formatted_line)
-            self._log_fh.flush()
-            offset = self._log_fh.tell()
+                    if self._log_fh.tell() > MAX_LOG_BYTES:
+                        self._log_fh.close()
+                        bak = self.log_file + ".1"
+                        try:
+                            os.replace(self.log_file, bak)
+                        except OSError:
+                            pass
+                        self._log_fh = open(self.log_file, "w", encoding="utf-8", buffering=1)
+                        with self._lock:
+                            self._marks.clear()
+                            self._last_mark_offset = 0
+                            self._last_mark_label = ""
+                    self._log_fh.write(formatted_line)
+                    self._log_fh.flush()
+                    offset = self._log_fh.tell()
+                except (OSError, ValueError):
+                    if self.log_storage == "ramdisk":
+                        failover_line, did_failover = self._failover_to_ssd_locked()
+                        if self._log_fh is not None:
+                            try:
+                                self._log_fh.write(formatted_line)
+                                self._log_fh.flush()
+                                offset = self._log_fh.tell()
+                            except (OSError, ValueError):
+                                pass
             if is_device_line:
                 self._lines_logged += 1
+        if failover_line:
+            self._broadcast(failover_line)
         self._broadcast(formatted_line)
+        if did_failover:
+            notify_cached_ram_build(async_fire=True)
         return offset
 
     def _emit_meta(self, message: str) -> int:
@@ -556,8 +1140,10 @@ class SerialBrokerDaemon:
             self._ser = None
 
     def _write_state_file(self) -> None:
+        os.makedirs(os.path.dirname(self.state_file) or ".", exist_ok=True)
         data = {
             "pid": os.getpid(),
+            "startFileTimeUtc": self._start_ft,
             "host_pid": self.host_pid,
             "host_name": self.host_name,
             "target_key": self.target_key,
@@ -566,10 +1152,12 @@ class SerialBrokerDaemon:
             "ctrl_host": self.ctrl_host,
             "ctrl_port": self.ctrl_port,
             "log_file": self.log_file,
+            "log_storage": self.log_storage,
+            "ram_lock_file": self._ram_lock_file,
             "idle_timeout": self.idle_timeout,
             "started_at": self._started_iso,
         }
-        tmp = self.state_file + f".tmp.{os.getpid()}"
+        tmp = self.state_file + f".tmp.{os.getpid()}.{threading.get_ident()}"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
         os.replace(tmp, self.state_file)
@@ -585,17 +1173,18 @@ class SerialBrokerDaemon:
             pass
 
     def _host_watchdog_loop(self, h_proc: int) -> None:
-        k32 = ctypes.windll.kernel32
+        k32 = _kernel32()
         try:
             while not self._stop_evt.is_set():
                 rc = k32.WaitForSingleObject(wintypes.HANDLE(h_proc), 250)
                 if rc == 0:  # WAIT_OBJECT_0 -> Antigravity host exited!
                     self._stop_evt.set()
                     self._wake_evt.set()
-                    try:
-                        self._ctrl_sock.close()
-                    except OSError:
-                        pass
+                    if self._ctrl_sock is not None:
+                        try:
+                            self._ctrl_sock.close()
+                        except OSError:
+                            pass
                     break
         finally:
             k32.CloseHandle(wintypes.HANDLE(h_proc))
@@ -655,18 +1244,23 @@ class SerialBrokerDaemon:
         label = str(req.get("label", f"pid-{client_pid}"))
 
         sub = Subscriber(conn, client_pid=client_pid, label=label)
+        with self._lock:
+            cur_state = self._state
+            cur_log_file = self.log_file
+            cur_log_storage = self.log_storage
         ack = {
             "ok": True,
             "broker_pid": os.getpid(),
-            "state": self._state,
-            "log_file": self.log_file,
+            "state": cur_state,
+            "log_file": cur_log_file,
+            "log_storage": cur_log_storage,
         }
         if not sub.send_line(json.dumps(ack) + "\n"):
             return
 
-        if tail_lines > 0 and os.path.isfile(self.log_file):
+        if tail_lines > 0 and os.path.isfile(cur_log_file):
             try:
-                with open(self.log_file, "r", encoding="utf-8", errors="replace") as fh:
+                with open(cur_log_file, "r", encoding="utf-8", errors="replace") as fh:
                     recent = fh.readlines()[-tail_lines:]
                 for ln in recent:
                     if not sub.send_line(ln):
@@ -709,13 +1303,27 @@ class SerialBrokerDaemon:
         self._touch_activity()
 
         with self._lock:
+            prev_lease_holder = self._lease_holder
+            prev_paused_until = self._paused_until
+            prev_pause_reason = self._pause_reason
+            prev_state = self._state
             self._lease_holder = {"pid": holder_pid, "reason": reason, "since": now_ts()}
             self._paused_until = time.monotonic() + timeout
             self._pause_reason = f"{reason} (pid={holder_pid})"
             self._close_serial_locked()
             self._state = "leased"
         self._wake_evt.set()
-        self._not_connecting_evt.wait(timeout=3.0)
+        if not self._not_connecting_evt.wait(timeout=4.0):
+            with self._lock:
+                self._lease_holder = prev_lease_holder
+                self._paused_until = prev_paused_until
+                self._pause_reason = prev_pause_reason
+                self._state = prev_state
+            self._wake_evt.set()
+            conn.sendall(
+                (json.dumps({"ok": False, "error": "Broker busy establishing serial connection"}) + "\n").encode("utf-8")
+            )
+            return
         time.sleep(0.08)  # Allow remote hub4com to recycle single-client TCP state
         self._emit_meta(f"Paused for {reason} (pid={holder_pid})")
 
@@ -776,6 +1384,8 @@ class SerialBrokerDaemon:
                     "last_mark_label": self._last_mark_label,
                     "last_mark_offset": self._last_mark_offset,
                     "idle_seconds_remaining": idle_rem,
+                    "log_file": self.log_file,
+                    "log_storage": self.log_storage,
                 }
 
         self._touch_activity()
@@ -823,9 +1433,30 @@ class SerialBrokerDaemon:
 
         if cmd == "reboot":
             capture_sec = float(req.get("capture", 0.0))
+            failover_line: str | None = None
+            did_failover = False
             with self._log_lock:
-                self._log_fh.flush()
-                start_offset = self._log_fh.tell()
+                pre_log_file = self.log_file
+                start_offset = 0
+                if self._log_fh is not None:
+                    try:
+                        self._log_fh.flush()
+                        start_offset = self._log_fh.tell()
+                    except (OSError, ValueError):
+                        if self.log_storage == "ramdisk":
+                            failover_line, did_failover = self._failover_to_ssd_locked()
+                            pre_log_file = self.log_file
+                            if self._log_fh is not None:
+                                try:
+                                    self._log_fh.flush()
+                                    start_offset = self._log_fh.tell()
+                                except (OSError, ValueError):
+                                    start_offset = 0
+            if failover_line:
+                self._broadcast(failover_line)
+            if did_failover:
+                notify_cached_ram_build(async_fire=True)
+
             with self._lock:
                 if self._paused_until > 0 or self._lease_holder is not None:
                     return {"ok": False, "error": f"Monitor is currently busy ({self._state})"}
@@ -840,9 +1471,18 @@ class SerialBrokerDaemon:
             captured = ""
             if capture_sec > 0:
                 time.sleep(capture_sec)
-                with open(self.log_file, "r", encoding="utf-8", errors="replace") as fh:
-                    fh.seek(start_offset)
-                    captured = fh.read()
+                cur_log = self.log_file
+                if cur_log != pre_log_file:
+                    start_offset = 0
+                try:
+                    if os.path.isfile(cur_log):
+                        if os.path.getsize(cur_log) < start_offset:
+                            start_offset = 0
+                        with open(cur_log, "r", encoding="utf-8", errors="replace") as fh:
+                            fh.seek(start_offset)
+                            captured = fh.read()
+                except OSError:
+                    captured = ""
             return {"ok": True, "offset": start_offset, "captured": captured}
 
         if cmd == "stop":
@@ -871,22 +1511,44 @@ class SerialBrokerDaemon:
                 return 0
             threading.Thread(target=self._host_watchdog_loop, args=(h_proc,), daemon=True).start()
 
-        self._write_state_file()
-        threading.Thread(target=self._ctrl_loop, daemon=True).start()
-
-        host_tag = f", host={self.host_name}:{self.host_pid}" if self.host_pid else ""
-        self._emit_meta(
-            f"Broker started on {self.port_url} @ {self.baud} baud (pid={os.getpid()}, ctrl=127.0.0.1:{self.ctrl_port}{host_tag})"
-        )
-
         partial = bytearray()
         last_rx_monotonic = 0.0
         backoff = 0.15
         ever_connected = False
+        waited_for_upload_notice = False
+        last_ram_probe = time.monotonic()
 
         try:
+            self._ctrl_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._ctrl_sock.bind(("127.0.0.1", 0))
+            self._ctrl_sock.listen(16)
+            self.ctrl_host, self.ctrl_port = self._ctrl_sock.getsockname()
+
+            self._open_initial_log_and_lock()
+            self._write_state_file()
+            threading.Thread(target=self._ctrl_loop, daemon=True).start()
+
+            host_tag = f", host={self.host_name}:{self.host_pid}" if self.host_pid else ""
+            self._emit_meta(
+                f"Broker started on {self.port_url} @ {self.baud} baud (pid={os.getpid()}, ctrl=127.0.0.1:{self.ctrl_port}{host_tag})"
+            )
+
             while not self._stop_evt.is_set():
                 now_m = time.monotonic()
+
+                # Lightweight ~2s idle probe if RAMDisk log vanished while idle
+                if self.log_storage == "ramdisk" and (now_m - last_ram_probe) >= 2.0:
+                    last_ram_probe = now_m
+                    if not os.path.isfile(self.log_file):
+                        failover_line = None
+                        did_failover = False
+                        with self._log_lock:
+                            if self.log_storage == "ramdisk" and not os.path.isfile(self.log_file):
+                                failover_line, did_failover = self._failover_to_ssd_locked()
+                        if failover_line:
+                            self._broadcast(failover_line)
+                        if did_failover:
+                            notify_cached_ram_build(async_fire=True)
 
                 # Check idle auto-shutdown when 0 watchers and 0 leases/pauses are active
                 with self._lock:
@@ -917,6 +1579,35 @@ class SerialBrokerDaemon:
                 with self._lock:
                     ser = self._ser
                 if ser is None:
+                    # Probe upload_<hash>.lock before opening serial port so mid-upload spawn waits passively
+                    upload_probe = FileLock(upload_lock_file_for_key(self.target_key), timeout=0.0, poll_interval=0.0)
+                    upload_busy = False
+                    try:
+                        upload_probe.acquire()
+                        upload_probe.release()
+                    except (TimeoutError, OSError):
+                        upload_busy = True
+
+                    if upload_busy:
+                        with self._lock:
+                            self._state = "leased"
+                            if self._lease_holder is None:
+                                self._lease_holder = {"pid": 0, "reason": "esptool", "since": now_ts()}
+                        if not waited_for_upload_notice:
+                            waited_for_upload_notice = True
+                            self._emit_meta(f"Waiting for active upload to finish before opening {self.port_url}")
+                        self._wake_evt.wait(timeout=0.15)
+                        self._wake_evt.clear()
+                        continue
+
+                    if waited_for_upload_notice:
+                        waited_for_upload_notice = False
+                        with self._lock:
+                            if self._lease_holder and self._lease_holder.get("pid") == 0:
+                                self._lease_holder = None
+                            if self._state == "leased" and self._paused_until == 0:
+                                self._state = "resuming"
+
                     self._not_connecting_evt.clear()
                     try:
                         new_ser = open_serial_passive(self.port_url, self.baud)
@@ -1000,13 +1691,27 @@ class SerialBrokerDaemon:
                 self._close_serial_locked()
             for sub in subs:
                 sub.close()
-            try:
-                self._ctrl_sock.close()
-            except Exception:
-                pass
+            if self._ctrl_sock is not None:
+                try:
+                    self._ctrl_sock.close()
+                except Exception:
+                    pass
             self._remove_state_file()
             with self._log_lock:
-                self._log_fh.close()
+                if self._log_fh is not None:
+                    try:
+                        self._log_fh.close()
+                    except Exception:
+                        pass
+                    self._log_fh = None
+            if self._ram_lock_file:
+                try:
+                    if os.path.isfile(self._ram_lock_file):
+                        os.remove(self._ram_lock_file)
+                except OSError:
+                    pass
+                self._ram_lock_file = None
+                notify_cached_ram_build(async_fire=False)
         return 0
 
 
@@ -1037,12 +1742,32 @@ class UploadPortLease:
         flock.acquire()
         self._file_lock = flock
 
-        # 2. If a serial_monitor broker is running for `key`, acquire a live connection-tied lease
+        # 2. Coordinate with spawn_<hash>.lock before inspecting mon_<hash>.json and leasing
         try:
-            for mon in list_active_monitors(cleanup_stale=True):
-                if mon.get("target_key") == key:
-                    sock = socket.create_connection((mon["ctrl_host"], int(mon["ctrl_port"])), timeout=5.0)
-                    sock.settimeout(5.0)
+            with FileLock(spawn_lock_file_for_key(key), timeout=15.0):
+                sf = state_file_for_key(key)
+                if not os.path.isfile(sf):
+                    return self
+                info = None
+                try:
+                    with open(sf, "r", encoding="utf-8") as fh:
+                        info = json.load(fh)
+                except Exception:
+                    info = None
+                if not isinstance(info, dict) or not info.get("ctrl_host") or not info.get("ctrl_port"):
+                    _cleanup_stale_state_file(sf, info if isinstance(info, dict) else None)
+                    return self
+
+                pid = info.get("pid")
+                start_ft = info.get("startFileTimeUtc")
+                if not is_verified_process_alive(pid, start_ft):
+                    _cleanup_stale_state_file(sf, info)
+                    return self
+
+                sock = None
+                try:
+                    sock = socket.create_connection((info["ctrl_host"], int(info["ctrl_port"])), timeout=6.0)
+                    sock.settimeout(6.0)
                     req = {
                         "cmd": "lease_port",
                         "reason": self.reason,
@@ -1056,21 +1781,32 @@ class UploadPortLease:
                         if not chunk:
                             break
                         buf.extend(chunk)
-                    resp = json.loads(bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace") or "{}")
-                    if resp.get("ok"):
-                        self._lease_sock = sock
-                        self.broker_active = True
-                    else:
+                    raw_line = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+                    resp = json.loads(raw_line) if raw_line else {}
+                except Exception as exc:
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
+                    raise RuntimeError(
+                        f"Active serial monitor broker (pid={pid}) holds {key}, but lease_port failed: {exc}"
+                    ) from exc
+
+                if not resp.get("ok"):
+                    try:
                         sock.close()
-                    break
-        except Exception:
-            if self._lease_sock:
-                try:
-                    self._lease_sock.close()
-                except Exception:
-                    pass
-                self._lease_sock = None
-            self.broker_active = False
+                    except Exception:
+                        pass
+                    detail = resp.get("error") or resp
+                    raise RuntimeError(
+                        f"Active serial monitor broker (pid={pid}) holds {key}, but lease_port failed: {detail}"
+                    )
+                self._lease_sock = sock
+                self.broker_active = True
+        except BaseException:
+            self.release()
+            raise
         return self
 
     def release(self, reset: bool = False) -> None:
@@ -1119,6 +1855,8 @@ def cmd_broker_internal(args: argparse.Namespace) -> int:
         truncate=args.truncate,
         host_pid=args.host_pid,
         host_name=args.host_name,
+        log_storage=args.log_storage,
+        ram_plugin_root=args.ram_plugin_root,
     )
     return broker.run()
 
@@ -1342,15 +2080,21 @@ def cmd_resume(args: argparse.Namespace) -> int:
 def cmd_stop(args: argparse.Namespace) -> int:
     if args.all:
         monitors = list_active_monitors(cleanup_stale=True)
+        rc = 0
         for mon in monitors:
-            send_ctrl_request(mon["ctrl_host"], int(mon["ctrl_port"]), {"cmd": "stop"})
-            print(f"Stopped broker on {mon['target_key']} (pid={mon['pid']}).")
+            if stop_monitor_entry(mon):
+                print(f"Stopped broker on {mon['target_key']} (pid={mon['pid']}).")
+            else:
+                sys.stderr.write(f"Failed to stop broker on {mon['target_key']} (pid={mon['pid']}).\n")
+                rc = 1
         if not monitors:
             print("No active serial monitors.")
-        return 0
+        return rc
 
     mon = resolve_running_monitor(args.port)
-    send_ctrl_request(mon["ctrl_host"], int(mon["ctrl_port"]), {"cmd": "stop"})
+    if not stop_monitor_entry(mon):
+        sys.stderr.write(f"Failed to stop broker on {mon['target_key']} (pid={mon['pid']}).\n")
+        return 1
     print(f"Stopped broker on {mon['target_key']} (pid={mon['pid']}).")
     return 0
 
@@ -1366,6 +2110,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_brk.add_argument("--baud", type=int, default=DEFAULT_BAUD)
     p_brk.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT)
     p_brk.add_argument("--log", required=True)
+    p_brk.add_argument("--log-storage", choices=["ramdisk", "ssd", "custom"], default="ssd")
+    p_brk.add_argument("--ram-plugin-root", default=None)
     p_brk.add_argument("--truncate", action="store_true")
     p_brk.add_argument("--host-pid", type=int, default=None)
     p_brk.add_argument("--host-name", type=str, default=None)
@@ -1379,7 +2125,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_w.add_argument("--tail", type=int, default=20, help="Recent log lines to replay on attach (default: 20, 0 for none)")
         p_w.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT, help=f"Broker idle auto-exit seconds (default: {int(DEFAULT_IDLE_TIMEOUT)})")
         p_w.add_argument("--label", default=None, help="Optional watcher label shown in `status`")
-        p_w.add_argument("--log", "-l", default=None, help="Optional custom shared log file path (default: %TEMP%\\agy_serial_monitor\\logs\\...)")
+        p_w.add_argument("--log", "-l", default=None, help="Optional custom shared log file path (default: RAMDisk if active, else <DATA_DIR>\\logs\\...)")
         p_w.add_argument("--mirror-log", default=None, help="Optional per-conversation mirror log file")
         p_w.add_argument("--truncate", action="store_true", help="Truncate log file if starting a fresh broker")
         p_w.set_defaults(func=cmd_watch)

@@ -232,20 +232,42 @@ def _run_esptool_with_rfc2217_fixes() -> None:
     deferred_reset = False
     target_port = _extract_esptool_port(sys.argv[1:])
     if target_port:
-        try:
-            tooling_dir = os.path.dirname(os.path.abspath(inspect.getfile(inspect.currentframe())))
+        tooling_dir = os.path.dirname(os.path.abspath(inspect.getfile(inspect.currentframe())))
+        bundled_mon = os.path.join(tooling_dir, "serial_monitor.py")
+        if os.path.isfile(bundled_mon):
             if tooling_dir not in sys.path:
                 sys.path.insert(0, tooling_dir)
-            import serial_monitor as _smon
+            try:
+                import serial_monitor as _smon
+            except Exception as exc:
+                sys.stderr.write(
+                    f"[pio_hub4com_rfc2217] ERROR: Failed to import bundled serial_monitor.py ({bundled_mon}): {exc}\n"
+                    "Refusing to invoke esptool to avoid wedging single-client hub4com/COM port.\n"
+                )
+                sys.exit(2)
+        else:
+            _smon = None
+            sys.stderr.write(
+                f"[pio_hub4com_rfc2217] WARNING: serial_monitor.py not found beside {tooling_dir}; "
+                "proceeding without broker upload lease.\n"
+            )
 
-            upload_lease = _smon.UploadPortLease(target_port, reason="esptool").acquire()
-            if upload_lease.broker_active:
-                new_tail, deferred_reset = _defer_after_reset_arg(sys.argv[1:])
-                sys.argv[1:] = new_tail
-        except Exception:
-            if upload_lease is not None:
-                upload_lease.release(reset=False)
-            upload_lease = None
+        if _smon is not None:
+            try:
+                upload_lease = _smon.UploadPortLease(target_port, reason="esptool").acquire()
+                if upload_lease.broker_active:
+                    new_tail, deferred_reset = _defer_after_reset_arg(sys.argv[1:])
+                    sys.argv[1:] = new_tail
+            except Exception as exc:
+                if upload_lease is not None:
+                    upload_lease.release(reset=False)
+                upload_lease = None
+                sys.stderr.write(
+                    f"[pio_hub4com_rfc2217] ERROR: Failed to acquire exclusive upload lease for '{target_port}': {exc}\n"
+                    "Refusing to invoke esptool to avoid wedging single-client hub4com/COM port.\n"
+                    f'Check `serial_monitor.py status` or run `serial_monitor.py stop --port "{target_port}"` and retry.\n'
+                )
+                sys.exit(2)
 
     esptool_ok = False
     try:

@@ -48,6 +48,12 @@ Relative to this `SKILL.md` file (`<plugin-root>\skills\esp-remote-serial\SKILL.
 
 ESP8266 ROM boot logs (`boot: (3,6)`, `(1,7)`, crash backtraces) and `ESP8266_RTOS_SDK` console output default to **`74880` baud**. Because `com2tcp-rfc2217` (and `COMx`) only allows one open client, always go through `serial_monitor.py`, which shares a single connection across Antigravity conversations and the **Serial Monitor** side panel, yields automatically during `pio_hub4com_rfc2217.py` uploads without losing boot logs, and auto-exits on Antigravity close or `60s` idle.
 
+- **Invariant IPC & Automatic Log Routing**:
+  - Broker metadata (`mon_*.json`) and locks (`spawn_*.lock`, `upload_*.lock`) always live in `<DATA_DIR>\runtime\` (`$HOME\.gemini\antigravity\sidecar_data\serial-monitor\monitor\data\runtime\`), completely immune to build-wrapper `TEMP`/`TMP` redirections.
+  - Rolling logs route automatically to `<RamRoot>\plugins\serial-monitor\logs\` (`· RAM` in the UI telemetry label) when `cached-ram-build` is active and idle, with automatic runtime SSD failover to `<DATA_DIR>\logs\` (`· SSD`).
+  - If `watch` / `Start` is launched while an `esptool` upload already holds `upload_*.lock`, the broker starts passively in `leased` state and opens the serial port automatically once the upload finishes.
+  - If a live broker is wedged and fails `ping`, `status` and the UI surface it as `unresponsive` so `serial_monitor.py stop --port ...` (or clicking **Stop** in the UI) can terminate it cleanly.
+
 - **Launch `watch` FIRST as a Background Daemon**:
   - Antigravity terminates child process trees of short-lived (`IsDaemon = false`) tool commands when they exit. Always start `watch` **first** with `IsDaemon = true`, `WaitMsBeforeAsync = 500`, and `toolSummary = "Serial monitor (<host>:<port>)"` so the broker is anchored under a persistent daemon session.
 
@@ -77,7 +83,7 @@ $port = "rfc2217://<host>:<port>?ign_set_control"
 
 `pio_hub4com_rfc2217.py` patches `pyserial`/`esptool` RFC2217 bugs (Telnet binary negotiation, eliminating ~27s of redundant per-command port reconfigurations, and fusing `DTR_ON + RTS_OFF` into one TCP segment so NodeMCU 2-transistor auto-reset enters `(1,7)` UART bootloader mode reliably over network RTT).
 
-When `serial_monitor.py` is active, `pio_hub4com_rfc2217.py` acquires an exclusive `UploadPortLease`, converts `--after hard_reset` to `no_reset` during upload, and queues a clean `RTS` pulse at `74880` baud on lease release — capturing **100% of ROM boot logs from byte 0**.
+When `serial_monitor.py` is active, `pio_hub4com_rfc2217.py` acquires an exclusive `UploadPortLease`, converts `--after hard_reset` to `no_reset` during upload, and queues a clean `RTS` pulse at `74880` baud on lease release — capturing **100% of ROM boot logs from byte 0**. If an active broker cannot grant `lease_port` (or bundled `serial_monitor.py` fails to import), `pio_hub4com_rfc2217.py` **fails fast with exit code `2`** instead of invoking `esptool` and wedging single-client `com2tcp-rfc2217` — run `serial_monitor.py status` or `serial_monitor.py stop --port "<port>"` and retry.
 
 - **Upload Baud**: PlatformIO reads it only from `upload_speed` in `platformio.ini` (else the board default, e.g. `921600` for `esp01_4m`) — there is no `PLATFORMIO_UPLOAD_SPEED` env override or `pio run` CLI flag. Set `upload_speed = 2000000` for the verified `com2tcp-rfc2217` ceiling (`0.00%` divisor error on ESP8266's `80 MHz` UART clock; `> 2000000` is rejected by Windows UART drivers), or `921600` if a legacy USB-UART bridge does not support `2000000`.
 - **Pass `--disable-auto-clean` on upload targets**: PlatformIO hashes the resolved project config (including `PLATFORMIO_EXTRA_SCRIPTS` and `PLATFORMIO_UPLOAD_PORT`) into `.pio\build\<env>\project.checksum` and wipes the build directory on mismatch, so adding the post-script only for uploads otherwise forces a full rebuild + relink. Pass the port via `--upload-port` (not hashed).
