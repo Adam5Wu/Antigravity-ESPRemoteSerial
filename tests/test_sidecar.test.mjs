@@ -129,7 +129,7 @@ test('listActiveBrokers, findActiveBroker, and buildMergedTargets discover Pytho
     const brokers = await listActiveBrokers();
     assert.equal(brokers.length, 1);
     assert.equal(brokers[0].target_key, key);
-    assert.equal(brokers[0].log_storage, 'ssd');
+    assert.equal(brokers[0].log_storage, 'disk');
     assert.equal(brokers[0].unresponsive, false);
 
     const found = await findActiveBroker(portUrl);
@@ -140,7 +140,7 @@ test('listActiveBrokers, findActiveBroker, and buildMergedTargets discover Pytho
     const t = targets.find((item) => item.targetKey === key);
     assert.ok(t);
     assert.equal(t.active, true);
-    assert.equal(t.broker.logStorage, 'ssd');
+    assert.equal(t.broker.logStorage, 'disk');
     assert.equal(t.broker.unresponsive, false);
     assert.ok(t.broker.logFile);
 
@@ -195,14 +195,14 @@ test('StreamSession wakes waitForUpdate immediately on log_storage/log_file fail
       state: 'streaming',
       baud: 74880,
       watcher_count: 1,
-      log_storage: 'ssd',
+      log_storage: 'disk',
       log_file: 'C:\\data\\logs\\a.log',
     });
   }, 40);
 
   const snap = await waiter;
   assert.ok(snap.stateSeq > baseStateSeq);
-  assert.equal(snap.broker.log_storage, 'ssd');
+  assert.equal(snap.broker.log_storage, 'disk');
   assert.equal(snap.broker.log_file, 'C:\\data\\logs\\a.log');
   sess.destroy();
 });
@@ -237,7 +237,7 @@ data = {
     "ctrl_host": h,
     "ctrl_port": p,
     "log_file": sys.argv[4],
-    "log_storage": "ssd",
+    "log_storage": "disk",
 }
 with open(sys.argv[5], "w", encoding="utf-8") as fh:
     json.dump(data, fh)
@@ -308,8 +308,9 @@ test('UI app.js and styles.css contain storage tier telemetry, meta-warn failove
   assert.match(appJs, /failed over\|unavailable/);
   assert.match(appJs, /logStorage:\s*state\.liveBroker\.log_storage/);
   assert.match(appJs, /' · RAM'/);
-  assert.match(appJs, /' · SSD'/);
-  assert.match(appJs, /' · FILE'/);
+  assert.match(appJs, /' · Disk'/);
+  assert.equal(appJs.includes("' · SSD'"), false);
+  assert.equal(appJs.includes("' · FILE'"), false);
   assert.match(appJs, /state-unresponsive/);
   assert.match(appJs, /'Unresponsive'/);
   assert.match(stylesCss, /\.chip-dot\.unresponsive\b/);
@@ -418,7 +419,7 @@ with open(sys.argv[4], "w", encoding="utf-8") as fh:
         "baud": 74880,
         "ctrl_host": h,
         "ctrl_port": p,
-        "log_storage": "ssd",
+        "log_storage": "disk",
     }, fh)
 print("READY", flush=True)
 while True:
@@ -599,7 +600,7 @@ test('app.js recovers from stopped state on refreshTargets when external streami
       configuredBaud: 74880,
       saved: true,
       active: true,
-      broker: { pid: 1001, state: 'streaming', baud: 74880, watcherCount: 1, watchers: [], bytesRx: 128, linesLogged: 1, logStorage: 'ssd', logFile: 'C:\\ssd.log' },
+      broker: { pid: 1001, state: 'streaming', baud: 74880, watcherCount: 1, watchers: [], bytesRx: 128, linesLogged: 1, logStorage: 'disk', logFile: 'C:\\disk.log' },
     },
   ];
 
@@ -738,7 +739,7 @@ test('app.js recovers from stopped state on refreshTargets when external streami
     assert.equal(getEl('btn-stop').disabled, false);
     assert.equal(getEl('telemetry-label').textContent, '2w · 2.0 KB · RAM');
 
-    // 2. Attach again, let /api/stream report 'stopped', then new unresponsive SSD broker appears
+    // 2. Attach again, let /api/stream report 'stopped', then new unresponsive Disk broker appears
     await getEl('btn-attach').dispatch('click');
     await new Promise((r) => setTimeout(r, 10));
     assert.ok(streamWaitResolve);
@@ -759,8 +760,8 @@ test('app.js recovers from stopped state on refreshTargets when external streami
           watchers: [],
           bytesRx: 0,
           linesLogged: 0,
-          logStorage: 'ssd',
-          logFile: 'C:\\ssd.log',
+          logStorage: 'disk',
+          logFile: 'C:\\disk.log',
         },
       },
     ];
@@ -776,7 +777,7 @@ test('app.js recovers from stopped state on refreshTargets when external streami
     assert.equal(getEl('btn-attach').textContent, 'Attach');
     assert.equal(getEl('btn-attach').disabled, true);
     assert.equal(getEl('btn-stop').disabled, false);
-    assert.equal(getEl('telemetry-label').textContent, '0w · 0 B · SSD');
+    assert.equal(getEl('telemetry-label').textContent, '0w · 0 B · Disk');
   } finally {
     for (const t of timers) clearTimeout(t);
   }

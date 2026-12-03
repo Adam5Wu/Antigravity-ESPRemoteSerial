@@ -719,20 +719,16 @@
       const storageSuffix =
         broker.logStorage === 'ramdisk'
           ? ' · RAM'
-          : broker.logStorage === 'ssd'
-            ? ' · SSD'
-            : broker.logStorage === 'custom'
-              ? ' · FILE'
-              : '';
+          : broker.logStorage === 'disk'
+            ? ' · Disk'
+            : '';
       tel.textContent = `${wCount}w · ${formatBytes(broker.bytesRx)}${storageSuffix}`;
       const tierLabel =
         broker.logStorage === 'ramdisk'
           ? 'RAMDisk'
-          : broker.logStorage === 'ssd'
-            ? 'SSD'
-            : broker.logStorage === 'custom'
-              ? 'Custom'
-              : '';
+          : broker.logStorage === 'disk'
+            ? 'Disk'
+            : '';
       const watcherNames = (broker.watchers || []).map((w) => w.label || `pid-${w.pid}`).join(', ') || 'none';
       tel.title = [
         `Broker PID: ${broker.pid}`,

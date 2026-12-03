@@ -213,8 +213,18 @@ class SerialMonitorTestSuite(unittest.TestCase):
                 check=True,
             )
             mon_a = json.loads(ensure_res.stdout)
-            self.assertEqual(mon_a["log_storage"], "ssd")
+            self.assertEqual(mon_a["log_storage"], "disk")
             self.assertTrue(mon_a.get("startFileTimeUtc", "").isdigit())
+
+            # User-facing log overrides (--log / --mirror-log) must be rejected on watch and ensure
+            for subcmd, extra_flag in (("watch", "--log"), ("watch", "--mirror-log"), ("ensure", "--log")):
+                bad = subprocess.run(
+                    [sys.executable, SERIAL_MONITOR_PATH, subcmd, "--port", srv.port_url, extra_flag, os.path.join(self.tmp_root, "x.log")],
+                    env=env_a,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(bad.returncode, 0, f"{subcmd} {extra_flag} should be rejected")
 
             env_b = self._sub_env(TEMP=temp_b, TMP=temp_b)
             status_res = subprocess.run(
@@ -348,7 +358,7 @@ data = {
     "ctrl_host": host,
     "ctrl_port": port,
     "log_file": os.path.join(os.path.dirname(state_path), "fake.log"),
-    "log_storage": "ssd",
+    "log_storage": "disk",
     "ram_lock_file": ram_lock or None,
 }
 os.makedirs(os.path.dirname(state_path), exist_ok=True)
@@ -547,7 +557,7 @@ while True:
                     "--log",
                     log_path,
                     "--log-storage",
-                    "ssd",
+                    "disk",
                 ],
                 env=self._sub_env(),
                 stdout=subprocess.DEVNULL,
@@ -755,7 +765,7 @@ while True:
                 proc.wait(timeout=3)
             srv.close()
 
-    def test_post_lock_pending_job_race_rollback_to_ssd(self) -> None:
+    def test_post_lock_pending_job_race_rollback_to_disk(self) -> None:
         srv = MockTcpSerialServer()
         # Simulate pendingJob appearing before _broker finishes opening RAMDisk handle
         self._write_crb_config(
@@ -798,7 +808,7 @@ while True:
                     break
                 time.sleep(0.05)
             self.assertIsNotNone(mon)
-            self.assertEqual(mon["log_storage"], "ssd")
+            self.assertEqual(mon["log_storage"], "disk")
             self.assertFalse(os.path.exists(ram_log), "Must never open RAMDisk log handle on pendingJob rollback")
             self.assertEqual(os.listdir(os.path.join(ram_plugin_root, ".locks")), [])
             self.assertTrue(os.path.isfile(mon["log_file"]))
@@ -808,7 +818,7 @@ while True:
                 proc.wait(timeout=3)
             srv.close()
 
-    def test_runtime_ssd_failover_and_reboot_capture(self) -> None:
+    def test_runtime_disk_failover_and_reboot_capture(self) -> None:
         srv = MockTcpSerialServer()
         ram_plugin_root = os.path.join(self.tmp_root, "ram_failover", "plugins", "serial-monitor")
         ram_log = os.path.join(ram_plugin_root, "logs", "failover.log")
@@ -849,25 +859,25 @@ while True:
             old_fh.close()
 
             daemon._emit_device_line("BOOT_LINE_AFTER_FAILOVER")
-            self.assertEqual(daemon.log_storage, "ssd")
+            self.assertEqual(daemon.log_storage, "disk")
             self.assertIn(os.path.join("sidecar_data", "serial-monitor", "monitor", "data", "logs"), daemon.log_file)
             self.assertIsNone(daemon._ram_lock_file)
             self.assertEqual(os.listdir(os.path.join(ram_plugin_root, ".locks")), [])
 
             with open(daemon.state_file, "r", encoding="utf-8") as fh:
                 state_disk = json.load(fh)
-            self.assertEqual(state_disk["log_storage"], "ssd")
+            self.assertEqual(state_disk["log_storage"], "disk")
             self.assertEqual(state_disk["log_file"], daemon.log_file)
 
             ping_resp = sm.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "ping"}, timeout=2.0)
-            self.assertEqual(ping_resp["log_storage"], "ssd")
+            self.assertEqual(ping_resp["log_storage"], "disk")
             self.assertEqual(ping_resp["log_file"], daemon.log_file)
 
             sub_sock.settimeout(2.0)
             streamed = ""
             while "BOOT_LINE_AFTER_FAILOVER" not in streamed:
                 streamed += sub_sock.recv(4096).decode("utf-8")
-            self.assertIn("RAMDisk log unavailable; failed over to SSD log", streamed)
+            self.assertIn("RAMDisk log unavailable; failed over to disk log", streamed)
             self.assertLess(
                 streamed.index("RAMDisk log unavailable"),
                 streamed.index("BOOT_LINE_AFTER_FAILOVER"),

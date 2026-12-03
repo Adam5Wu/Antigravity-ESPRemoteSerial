@@ -50,7 +50,7 @@ ESP8266 ROM boot logs (`boot: (3,6)`, `(1,7)`, crash backtraces) and `ESP8266_RT
 
 - **Invariant IPC & Automatic Log Routing**:
   - Broker metadata (`mon_*.json`) and locks (`spawn_*.lock`, `upload_*.lock`) always live in `<DATA_DIR>\runtime\` (`$HOME\.gemini\antigravity\sidecar_data\serial-monitor\monitor\data\runtime\`), completely immune to build-wrapper `TEMP`/`TMP` redirections.
-  - Rolling logs route automatically to `<RamRoot>\plugins\serial-monitor\logs\` (`· RAM` in the UI telemetry label) when `cached-ram-build` is active and idle, with automatic runtime SSD failover to `<DATA_DIR>\logs\` (`· SSD`).
+  - Rolling logs route automatically to `<RamRoot>\plugins\serial-monitor\logs\` (`· RAM` in the UI telemetry label) when `cached-ram-build` is active and idle, with automatic runtime disk failover to `<DATA_DIR>\logs\` (`· Disk`).
   - If `watch` / `Start` is launched while an `esptool` upload already holds `upload_*.lock`, the broker starts passively in `leased` state and opens the serial port automatically once the upload finishes.
   - If a live broker is wedged and fails `ping`, `status` and the UI surface it as `unresponsive` so `serial_monitor.py stop --port ...` (or clicking **Stop** in the UI) can terminate it cleanly.
 

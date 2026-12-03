@@ -86,7 +86,7 @@ def resolve_runtime_dir() -> str:
     return os.path.join(resolve_data_dir(), "runtime")
 
 
-def resolve_ssd_log_dir() -> str:
+def resolve_disk_log_dir() -> str:
     return os.path.join(resolve_data_dir(), "logs")
 
 
@@ -130,7 +130,7 @@ def _log_filename_for_key(target_key: str) -> str:
 
 
 def default_log_file_for_key(target_key: str) -> str:
-    ldir = resolve_ssd_log_dir()
+    ldir = resolve_disk_log_dir()
     os.makedirs(ldir, exist_ok=True)
     return os.path.join(ldir, _log_filename_for_key(target_key))
 
@@ -230,14 +230,12 @@ def resolve_ramdisk_plugin_root(drive_root_fn=None) -> str | None:
     return plugin_root
 
 
-def resolve_default_log_target(target_key: str, log_file: str | None = None) -> tuple[str, str, str | None]:
-    if log_file:
-        return os.path.abspath(log_file), "custom", None
+def resolve_default_log_target(target_key: str) -> tuple[str, str, str | None]:
     filename = _log_filename_for_key(target_key)
     plugin_root = resolve_ramdisk_plugin_root()
     if plugin_root:
         return os.path.join(plugin_root, "logs", filename), "ramdisk", plugin_root
-    return os.path.join(resolve_ssd_log_dir(), filename), "ssd", None
+    return os.path.join(resolve_disk_log_dir(), filename), "disk", None
 
 
 def _verify_ramdisk_still_eligible(ram_plugin_root: str) -> bool:
@@ -763,7 +761,6 @@ def ensure_broker(
     port_url: str,
     baud: int = DEFAULT_BAUD,
     idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
-    log_file: str | None = None,
     truncate: bool = False,
 ) -> dict:
     """
@@ -782,7 +779,7 @@ def ensure_broker(
                 return mon
 
         host_pid, host_name = find_antigravity_host_process()
-        resolved_log, log_storage, ram_plugin_root = resolve_default_log_target(key, log_file=log_file)
+        resolved_log, log_storage, ram_plugin_root = resolve_default_log_target(key)
 
         cmd = [
             sys.executable,
@@ -881,14 +878,14 @@ class SerialBrokerDaemon:
         truncate: bool = False,
         host_pid: int | None = None,
         host_name: str | None = None,
-        log_storage: str = "ssd",
+        log_storage: str = "disk",
         ram_plugin_root: str | None = None,
     ):
         self.port_url = port_url
         self.target_key = canonical_target_key(port_url)
         self.baud = baud
         self.log_file = os.path.abspath(log_file)
-        self.log_storage = log_storage if log_storage in ("ramdisk", "ssd", "custom") else "ssd"
+        self.log_storage = log_storage if log_storage in ("ramdisk", "disk") else "disk"
         self.ram_plugin_root = os.path.abspath(ram_plugin_root) if ram_plugin_root else None
         self._truncate = bool(truncate)
         self.idle_timeout = idle_timeout
@@ -999,7 +996,7 @@ class SerialBrokerDaemon:
                     except OSError:
                         pass
                     self.log_file = default_log_file_for_key(self.target_key)
-                    self.log_storage = "ssd"
+                    self.log_storage = "disk"
                     self.ram_plugin_root = None
                 else:
                     self._log_fh = self._open_log_handle(self.log_file, self._truncate)
@@ -1013,7 +1010,7 @@ class SerialBrokerDaemon:
                     except OSError:
                         pass
                 self.log_file = default_log_file_for_key(self.target_key)
-                self.log_storage = "ssd"
+                self.log_storage = "disk"
                 self.ram_plugin_root = None
 
         try:
@@ -1021,7 +1018,7 @@ class SerialBrokerDaemon:
         except OSError:
             self._log_fh = None
 
-    def _failover_to_ssd_locked(self) -> tuple[str | None, bool]:
+    def _failover_to_disk_locked(self) -> tuple[str | None, bool]:
         """Must be called with `self._log_lock` held. Preserves `_log_lock -> _lock` hierarchy."""
         if self.log_storage != "ramdisk":
             return None, False
@@ -1040,14 +1037,14 @@ class SerialBrokerDaemon:
             self._ram_lock_file = None
         self.ram_plugin_root = None
 
-        ssd_path = default_log_file_for_key(self.target_key)
+        disk_path = default_log_file_for_key(self.target_key)
         try:
-            self._log_fh = self._open_log_handle(ssd_path, False)
+            self._log_fh = self._open_log_handle(disk_path, False)
         except OSError:
             self._log_fh = None
 
-        self.log_file = ssd_path
-        self.log_storage = "ssd"
+        self.log_file = disk_path
+        self.log_storage = "disk"
         with self._lock:
             self._marks.clear()
             self._last_mark_offset = 0
@@ -1057,7 +1054,7 @@ class SerialBrokerDaemon:
             except OSError:
                 pass
 
-        notice = f"[{now_ts()}] === [MONITOR] RAMDisk log unavailable; failed over to SSD log ({ssd_path}) ===\n"
+        notice = f"[{now_ts()}] === [MONITOR] RAMDisk log unavailable; failed over to disk log ({disk_path}) ===\n"
         if self._log_fh is not None:
             try:
                 self._log_fh.write(notice)
@@ -1108,7 +1105,7 @@ class SerialBrokerDaemon:
                     offset = self._log_fh.tell()
                 except (OSError, ValueError):
                     if self.log_storage == "ramdisk":
-                        failover_line, did_failover = self._failover_to_ssd_locked()
+                        failover_line, did_failover = self._failover_to_disk_locked()
                         if self._log_fh is not None:
                             try:
                                 self._log_fh.write(formatted_line)
@@ -1444,7 +1441,7 @@ class SerialBrokerDaemon:
                         start_offset = self._log_fh.tell()
                     except (OSError, ValueError):
                         if self.log_storage == "ramdisk":
-                            failover_line, did_failover = self._failover_to_ssd_locked()
+                            failover_line, did_failover = self._failover_to_disk_locked()
                             pre_log_file = self.log_file
                             if self._log_fh is not None:
                                 try:
@@ -1544,7 +1541,7 @@ class SerialBrokerDaemon:
                         did_failover = False
                         with self._log_lock:
                             if self.log_storage == "ramdisk" and not os.path.isfile(self.log_file):
-                                failover_line, did_failover = self._failover_to_ssd_locked()
+                                failover_line, did_failover = self._failover_to_disk_locked()
                         if failover_line:
                             self._broadcast(failover_line)
                         if did_failover:
@@ -1866,7 +1863,6 @@ def cmd_ensure(args: argparse.Namespace) -> int:
         port_url=args.port,
         baud=args.baud,
         idle_timeout=args.idle_timeout,
-        log_file=args.log,
         truncate=args.truncate,
     )
     print(json.dumps(mon, indent=2))
@@ -1878,11 +1874,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
     Start (if needed) and subscribe to the detached serial broker, streaming output to stdout.
     Self-heals automatically if the broker process crashes; exits cleanly if `stop` is invoked.
     """
-    mirror_fh = None
-    if args.mirror_log:
-        os.makedirs(os.path.dirname(os.path.abspath(args.mirror_log)) or ".", exist_ok=True)
-        mirror_fh = open(args.mirror_log, "w" if args.truncate else "a", encoding="utf-8", buffering=1)
-
     first_attach = True
     try:
         while True:
@@ -1890,7 +1881,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 port_url=args.port,
                 baud=args.baud,
                 idle_timeout=args.idle_timeout,
-                log_file=args.log,
                 truncate=(args.truncate and first_attach),
             )
             tail_n = args.tail if first_attach else 0
@@ -1940,9 +1930,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
                             out_line = line + "\n"
                             sys.stdout.write(out_line)
                             sys.stdout.flush()
-                            if mirror_fh:
-                                mirror_fh.write(out_line)
-                                mirror_fh.flush()
                         if stopped_intentionally:
                             break
             except KeyboardInterrupt:
@@ -1962,9 +1949,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
             time.sleep(0.5)
     except KeyboardInterrupt:
         return 0
-    finally:
-        if mirror_fh:
-            mirror_fh.close()
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -2110,7 +2094,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_brk.add_argument("--baud", type=int, default=DEFAULT_BAUD)
     p_brk.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT)
     p_brk.add_argument("--log", required=True)
-    p_brk.add_argument("--log-storage", choices=["ramdisk", "ssd", "custom"], default="ssd")
+    p_brk.add_argument("--log-storage", choices=["ramdisk", "disk"], default="disk")
     p_brk.add_argument("--ram-plugin-root", default=None)
     p_brk.add_argument("--truncate", action="store_true")
     p_brk.add_argument("--host-pid", type=int, default=None)
@@ -2125,8 +2109,6 @@ def build_parser() -> argparse.ArgumentParser:
         p_w.add_argument("--tail", type=int, default=20, help="Recent log lines to replay on attach (default: 20, 0 for none)")
         p_w.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT, help=f"Broker idle auto-exit seconds (default: {int(DEFAULT_IDLE_TIMEOUT)})")
         p_w.add_argument("--label", default=None, help="Optional watcher label shown in `status`")
-        p_w.add_argument("--log", "-l", default=None, help="Optional custom shared log file path (default: RAMDisk if active, else <DATA_DIR>\\logs\\...)")
-        p_w.add_argument("--mirror-log", default=None, help="Optional per-conversation mirror log file")
         p_w.add_argument("--truncate", action="store_true", help="Truncate log file if starting a fresh broker")
         p_w.set_defaults(func=cmd_watch)
 
@@ -2134,7 +2116,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_ens.add_argument("--port", "-p", default=default_port, required=(default_port is None))
     p_ens.add_argument("--baud", "-b", type=int, default=DEFAULT_BAUD)
     p_ens.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT)
-    p_ens.add_argument("--log", "-l", default=None)
     p_ens.add_argument("--truncate", action="store_true")
     p_ens.set_defaults(func=cmd_ensure)
 
