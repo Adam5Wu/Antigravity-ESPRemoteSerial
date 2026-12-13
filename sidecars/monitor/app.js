@@ -10,7 +10,7 @@
 (() => {
   const TARGETS_POLL_MS = 2500;
   const MAX_CLIENT_LINES = 5000;
-  const PRESET_BAUDS = new Set(['74880', '115200', '230400', '460800', '921600', '2000000', '57600', '9600']);
+  const PRESET_BAUDS = new Set(['9600', '57600', '74880', '115200', '230400', '460800', '921600']);
 
   const $ = (id) => document.getElementById(id);
 
@@ -391,7 +391,7 @@
     }
 
     if (entry.kind === 'meta') {
-      if (/\b(Paused|Reconnect|dropped|disconnected|Stopping|stopped)\b/i.test(entry.plainText)) {
+      if (/\b(Paused|Reconnect|dropped|disconnected|Stopping|stopped|failed over|unavailable)\b/i.test(entry.plainText)) {
         row.classList.add('meta-warn');
       } else if (/\b(Connected|Reconnected|Resuming|started)\b/i.test(entry.plainText)) {
         row.classList.add('meta-ok');
@@ -598,6 +598,7 @@
         linesLogged: Number(state.liveBroker.lines_logged ?? state.liveBroker.linesLogged ?? 0),
         bytesRx: Number(state.liveBroker.bytes_rx ?? state.liveBroker.bytesRx ?? 0),
         logFile: state.liveBroker.log_file || state.liveBroker.logFile || null,
+        logStorage: state.liveBroker.log_storage || state.liveBroker.logStorage || null,
       };
     }
     return target.broker || null;
@@ -635,18 +636,21 @@
         dot.className = `chip-dot ${t.active ? bState : 'idle'}`;
         chip.appendChild(dot);
 
+        const nick = (t.nickname || '').trim();
         const titleSpan = document.createElement('span');
         titleSpan.className = 'chip-title';
-        titleSpan.textContent = t.nickname || t.displayEndpoint;
+        titleSpan.textContent = nick || t.displayEndpoint;
         chip.appendChild(titleSpan);
 
-        const subSpan = document.createElement('span');
-        subSpan.className = 'chip-sub';
         const baud = t.activeBaud || t.configuredBaud;
-        subSpan.textContent = t.nickname ? `${t.displayEndpoint}` : `${baud}`;
-        chip.appendChild(subSpan);
+        if (!nick) {
+          const subSpan = document.createElement('span');
+          subSpan.className = 'chip-sub';
+          subSpan.textContent = `${baud}`;
+          chip.appendChild(subSpan);
+        }
 
-        chip.title = `${t.nickname ? `${t.nickname} — ` : ''}${t.displayEndpoint} @ ${baud} baud (${
+        chip.title = `${nick ? `${nick} — ` : ''}${t.displayEndpoint} @ ${baud} baud (${
           t.active ? `active: ${bState}` : 'saved / idle'
         })`;
 
@@ -667,7 +671,8 @@
     if (!target) return;
 
     const broker = effectiveBrokerInfo(target);
-    const isRunning = Boolean(broker) && state.streamState !== 'stopped';
+    const isRunning =
+      Boolean(broker) && (state.streamState !== 'stopped' || (!state.attached && !state.actionBusy));
     const bState = broker?.state || 'idle';
     const baud = broker?.baud || target.configuredBaud;
 
@@ -682,6 +687,9 @@
     } else if (!isRunning) {
       pill.classList.add('state-idle');
       statusText.textContent = 'Idle';
+    } else if (bState === 'unresponsive') {
+      pill.classList.add('state-unresponsive');
+      statusText.textContent = 'Unresponsive';
     } else if (bState === 'leased') {
       pill.classList.add('state-leased');
       const reason = broker?.leaseHolder?.reason || 'esptool';
@@ -708,13 +716,25 @@
     const tel = $('telemetry-label');
     if (isRunning && broker) {
       const wCount = broker.watcherCount ?? 0;
-      tel.textContent = `${wCount}w · ${formatBytes(broker.bytesRx)}`;
+      const storageSuffix =
+        broker.logStorage === 'ramdisk'
+          ? ' · RAM'
+          : broker.logStorage === 'disk'
+            ? ' · Disk'
+            : '';
+      tel.textContent = `${wCount}w · ${formatBytes(broker.bytesRx)}${storageSuffix}`;
+      const tierLabel =
+        broker.logStorage === 'ramdisk'
+          ? 'RAMDisk'
+          : broker.logStorage === 'disk'
+            ? 'Disk'
+            : '';
       const watcherNames = (broker.watchers || []).map((w) => w.label || `pid-${w.pid}`).join(', ') || 'none';
       tel.title = [
         `Broker PID: ${broker.pid}`,
         `Watchers (${wCount}): ${watcherNames}`,
         `Lines logged: ${broker.linesLogged}`,
-        broker.logFile ? `Log: ${broker.logFile}` : '',
+        broker.logFile ? `Log${tierLabel ? ` (${tierLabel})` : ''}: ${broker.logFile}` : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -725,6 +745,7 @@
 
     // Buttons
     const attachBtn = $('btn-attach');
+    const isUnresponsive = bState === 'unresponsive';
     if (state.connecting) {
       attachBtn.textContent = 'Connecting…';
       attachBtn.disabled = true;
@@ -736,9 +757,11 @@
       attachBtn.title = 'Detach this UI view (broker stays alive for agents or idles out after 60s)';
     } else if (isRunning) {
       attachBtn.textContent = 'Attach';
-      attachBtn.disabled = false;
+      attachBtn.disabled = isUnresponsive;
       attachBtn.classList.add('ctrl-primary');
-      attachBtn.title = 'Attach live UI stream to this running broker';
+      attachBtn.title = isUnresponsive
+        ? 'Broker is unresponsive; click Stop to terminate and clean up'
+        : 'Attach live UI stream to this running broker';
     } else {
       attachBtn.textContent = 'Start';
       attachBtn.disabled = false;
@@ -747,10 +770,10 @@
     }
 
     const busyOrNotRunning = state.actionBusy || !isRunning;
-    $('btn-reboot').disabled = busyOrNotRunning || bState === 'leased' || bState === 'paused';
+    $('btn-reboot').disabled = busyOrNotRunning || isUnresponsive || bState === 'leased' || bState === 'paused';
 
     const pauseBtn = $('btn-pause');
-    pauseBtn.disabled = busyOrNotRunning || bState === 'leased';
+    pauseBtn.disabled = busyOrNotRunning || isUnresponsive || bState === 'leased';
     if (bState === 'paused') {
       pauseBtn.textContent = 'Resume';
       pauseBtn.classList.add('ctrl-active');
@@ -761,7 +784,7 @@
       pauseBtn.title = 'Temporarily release serial port';
     }
 
-    $('btn-mark').disabled = busyOrNotRunning;
+    $('btn-mark').disabled = busyOrNotRunning || isUnresponsive;
     $('btn-stop').disabled = busyOrNotRunning;
   }
 
@@ -809,6 +832,13 @@
     if (snap.streamState === 'stopped' || snap.streamState === 'detached') {
       state.attached = false;
       state.liveBroker = null;
+      if (snap.streamState === 'stopped' && !snap.broker) {
+        const sel = getSelectedTarget();
+        if (sel) {
+          sel.active = false;
+          sel.broker = null;
+        }
+      }
     } else {
       state.attached = true;
     }
@@ -932,6 +962,10 @@
     state.pausedByHide = false;
     if (switching) {
       closeMarkBar();
+      if (!state.attached) {
+        state.streamState = 'detached';
+        state.liveBroker = null;
+      }
     }
     if (switching || !state.attached) {
       await connectToTarget({ targetKey: target.targetKey }, { resetLogsIfNewTarget: switching });
@@ -968,17 +1002,26 @@
         }
       }
 
+      const prevSelectedKey = state.selectedKey;
       if (state.selectedKey && !state.targets.some((t) => t.targetKey === state.selectedKey)) {
         state.selectedKey = state.targets[0]?.targetKey || null;
       } else if (!state.selectedKey && state.targets.length > 0) {
         state.selectedKey = state.targets[0].targetKey;
       }
 
-      if (state.attached && state.selectedKey) {
-        const sel = state.targets.find((t) => t.targetKey === state.selectedKey);
-        if (sel?.broker) {
-          state.liveBroker = sel.broker;
-        }
+      const sel = state.selectedKey ? state.targets.find((t) => t.targetKey === state.selectedKey) : null;
+      if (
+        !state.attached &&
+        !state.connecting &&
+        !state.actionBusy &&
+        state.streamState === 'stopped' &&
+        (sel?.active || state.selectedKey !== prevSelectedKey)
+      ) {
+        state.streamState = 'detached';
+      }
+
+      if (state.attached && sel?.broker) {
+        state.liveBroker = sel.broker;
       }
 
       // If the user was previously attached, collapsed/hid the side pane, and reopened it while the broker is still active
