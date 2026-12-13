@@ -1050,6 +1050,64 @@ while True:
         daemon._remove_state_file()
         self.assertFalse(os.path.exists(daemon.state_file))
 
+    def test_cmd_reboot_fallback_respects_upload_lock(self) -> None:
+        port_url = "rfc2217://127.0.0.1:59999?ign_set_control"
+        key = sm.canonical_target_key(port_url)
+        lock = sm.FileLock(sm.upload_lock_file_for_key(key), timeout=5.0)
+        lock.acquire()
+        opened_calls = []
+        try:
+            with (
+                mock.patch.object(sm, "resolve_running_monitor", side_effect=RuntimeError("no broker")),
+                mock.patch.object(sm, "DEFAULT_PAUSE_TIMEOUT", 0.2),
+                mock.patch.object(sm, "open_serial_passive", side_effect=lambda *a, **kw: opened_calls.append(a)),
+            ):
+                with self.assertRaises(TimeoutError):
+                    sm.cmd_reboot(sm.argparse.Namespace(port=port_url, capture=0.0))
+            self.assertEqual(opened_calls, [], "cmd_reboot fallback must not open port while upload lock is held")
+        finally:
+            lock.release()
+
+        # Once upload lock is released, cmd_reboot acquires lock and opens serial port
+        mock_ser = mock.MagicMock()
+        mock_ser.read.return_value = b""
+        with (
+            mock.patch.object(sm, "resolve_running_monitor", side_effect=RuntimeError("no broker")),
+            mock.patch.object(sm, "open_serial_passive", return_value=mock_ser) as m_open,
+        ):
+            rc = sm.cmd_reboot(sm.argparse.Namespace(port=port_url, capture=0.0))
+        self.assertEqual(rc, 0)
+        m_open.assert_called_once()
+        mock_ser.close.assert_called_once()
+
+    def test_cmd_tail_lines_zero_and_negative(self) -> None:
+        port_url = "rfc2217://127.0.0.1:59998?ign_set_control"
+        log_path = os.path.join(self.tmp_root, "tail_test.log")
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write("line1\nline2\nline3\nline4\nline5\n")
+        fake_mon = {"log_file": log_path, "marks": {}, "last_mark_offset": 0}
+
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with mock.patch.object(sm, "resolve_running_monitor", return_value=fake_mon):
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc0 = sm.cmd_tail(sm.argparse.Namespace(port=port_url, lines=0, since_mark=None))
+            self.assertEqual(rc0, 0)
+            self.assertEqual(out_buf.getvalue(), "", "cmd_tail --lines 0 must output 0 lines")
+
+            out_buf2 = io.StringIO()
+            with redirect_stdout(out_buf2):
+                rc2 = sm.cmd_tail(sm.argparse.Namespace(port=port_url, lines=2, since_mark=None))
+            self.assertEqual(rc2, 0)
+            self.assertEqual(out_buf2.getvalue(), "line4\nline5\n")
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc_neg = sm.cmd_tail(sm.argparse.Namespace(port=port_url, lines=-1, since_mark=None))
+            self.assertEqual(rc_neg, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

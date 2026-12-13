@@ -15,6 +15,7 @@ import {
   canonicalTargetKey,
   findActiveBroker,
   listActiveBrokers,
+  normalizeTargetInput,
   resolveAppDataDir,
   resolveBrokerPaths,
   resolveDataDir,
@@ -977,6 +978,64 @@ test('listActiveBrokers safely cleans up stale mon_*.json while preserving malfo
     else process.env.PATH = prevPath;
     if (prevPy === undefined) delete process.env.SERIAL_MONITOR_PYTHON;
     else process.env.SERIAL_MONITOR_PYTHON = prevPy;
+    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
+    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('normalizeTargetInput validates/normalizes targets and POST /api/detach detaches cleanly', async () => {
+  const n1 = normalizeTargetInput({ host: '192.168.1.50:3030', baud: 115200, nickname: 'Board 1' });
+  assert.equal(n1.portUrl, 'rfc2217://192.168.1.50:3030?ign_set_control');
+  assert.equal(n1.targetKey, 'rfc2217://192.168.1.50:3030');
+  assert.equal(n1.baud, 115200);
+  assert.equal(n1.nickname, 'Board 1');
+
+  const n2 = normalizeTargetInput({ host: 'com4' });
+  assert.equal(n2.portUrl, 'COM4');
+  assert.equal(n2.targetKey, 'com4');
+  assert.equal(n2.isRemote, false);
+
+  const n3 = normalizeTargetInput({ host: 'rfc2217://esp1.local:4000' });
+  assert.equal(n3.portUrl, 'rfc2217://esp1.local:4000?ign_set_control');
+
+  assert.throws(() => normalizeTargetInput({ host: '' }), /Host\/IP \(or COM port\) is required/);
+  assert.throws(() => normalizeTargetInput({ host: 'bad host/name' }), /Invalid host/);
+  assert.throws(() => normalizeTargetInput({ host: '192.168.1.50', port: '70000' }), /TCP port must be between 1 and 65535/);
+  assert.throws(() => normalizeTargetInput({ host: '192.168.1.50', baud: 100 }), /Baud rate must be an integer/);
+
+  const { root, appData } = createTempEnv();
+  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  let handle = null;
+  try {
+    process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
+    delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    handle = await startSidecar({ webPort: 0, uiToken: 'detach-tok' });
+    const baseUrl = `http://127.0.0.1:${handle.webPort}`;
+
+    const det1 = await fetch(`${baseUrl}/api/detach`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'detach-tok' },
+      body: JSON.stringify({ targetKey: 'rfc2217://127.0.0.1:3030', clientId: 'c1' }),
+    });
+    assert.equal(det1.status, 200);
+    const j1 = await det1.json();
+    assert.equal(j1.ok, true);
+    assert.ok(Array.isArray(j1.targets));
+
+    const det2 = await fetch(`${baseUrl}/api/detach`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'detach-tok' },
+      body: JSON.stringify({ clientId: 'c1' }),
+    });
+    assert.equal(det2.status, 200);
+    const j2 = await det2.json();
+    assert.equal(j2.ok, true);
+  } finally {
+    if (handle) await handle.close();
     if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
     else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
     if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;

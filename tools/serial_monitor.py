@@ -2045,6 +2045,11 @@ def cmd_tail(args: argparse.Namespace) -> int:
             sys.stdout.write(fh.read())
         return 0
 
+    if args.lines < 0:
+        sys.stderr.write(f"Invalid --lines value '{args.lines}': must be >= 0.\n")
+        return 1
+    if args.lines == 0:
+        return 0
     with open(log_file, "r", encoding="utf-8", errors="replace") as fh:
         lines = fh.readlines()
     for line in lines[-args.lines :]:
@@ -2058,23 +2063,25 @@ def cmd_reboot(args: argparse.Namespace) -> int:
     except RuntimeError:
         if not args.port:
             raise
-        # No active broker; perform one-shot passive attach + RTS pulse directly
-        ser = open_serial_passive(args.port, DEFAULT_BAUD)
-        try:
-            ser.dtr = False
-            ser.rts = True
-            time.sleep(0.1)
-            ser.rts = False
-            if args.capture > 0:
-                end = time.monotonic() + args.capture
-                buf = bytearray()
-                while time.monotonic() < end:
-                    buf.extend(ser.read(1024))
-                sys.stdout.write(buf.decode("utf-8", errors="replace"))
-            else:
-                print("Reboot triggered.")
-        finally:
-            ser.close()
+        # No active broker; serialize against concurrent esptool uploads via upload_<hash>.lock
+        key = canonical_target_key(args.port)
+        with FileLock(upload_lock_file_for_key(key), timeout=DEFAULT_PAUSE_TIMEOUT, poll_interval=0.1):
+            ser = open_serial_passive(args.port, DEFAULT_BAUD)
+            try:
+                ser.dtr = False
+                ser.rts = True
+                time.sleep(0.1)
+                ser.rts = False
+                if args.capture > 0:
+                    end = time.monotonic() + args.capture
+                    buf = bytearray()
+                    while time.monotonic() < end:
+                        buf.extend(ser.read(1024))
+                    sys.stdout.write(buf.decode("utf-8", errors="replace"))
+                else:
+                    print("Reboot triggered.")
+            finally:
+                ser.close()
         return 0
 
     timeout = max(8.0, args.capture + 6.0)
