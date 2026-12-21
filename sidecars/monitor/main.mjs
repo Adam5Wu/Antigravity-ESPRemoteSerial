@@ -7,6 +7,7 @@
  *   - POST /api/targets/save    (Create or update a saved target bookmark / nickname)
  *   - POST /api/targets/delete  (Remove a saved target bookmark)
  *   - POST /api/connect         (Ensure broker if needed and attach UI client stream)
+ *   - POST /api/pin             (Pin or unpin a board session so it stays connected across tab switches)
  *   - POST /api/detach          (Release UI client stream lease so idle brokers can auto-exit)
  *   - GET  /api/stream          (Cursor long-poll for live log lines + broker state transitions)
  *   - POST /api/action          (Execute one-click `reboot`, `mark`, `pause`, `resume`, or `stop`)
@@ -206,10 +207,16 @@ function savePersistedState() {
 
 export const streamManager = new BrokerStreamManager();
 
-export async function buildMergedTargets(sortOverride = null) {
+export async function buildMergedTargets(sortOverride = null, clientId = null) {
   const persisted = getPersistedState();
+  if (clientId) {
+    streamManager.touchClientPresence(clientId);
+  }
   const activeBrokers = await listActiveBrokers();
   streamManager.syncActiveBrokers(activeBrokers);
+  if (clientId) {
+    streamManager.syncClientReadBaselines(clientId, activeBrokers);
+  }
   const brokerMap = new Map();
   for (const b of activeBrokers) {
     if (b?.target_key) {
@@ -226,6 +233,7 @@ export async function buildMergedTargets(sortOverride = null) {
     const broker = brokerMap.get(key) || null;
     const portUrl = broker?.port_url || saved?.portUrl || key;
     const endpoint = describeEndpoint(portUrl);
+    const clientStatus = streamManager.getClientTargetStatus(key, clientId, broker);
 
     items.push({
       targetKey: key,
@@ -239,7 +247,9 @@ export async function buildMergedTargets(sortOverride = null) {
       port: endpoint.port,
       displayEndpoint: endpoint.displayEndpoint,
       active: Boolean(broker),
-      uiAttached: attachedKeys.has(key),
+      uiAttached: clientId ? clientStatus.attached : attachedKeys.has(key),
+      pinned: clientStatus.pinned,
+      unreadCount: clientStatus.unreadCount,
       lastUsedAt: saved?.lastUsedAt || null,
       broker: broker
         ? {
@@ -342,9 +352,10 @@ export async function startSidecar(options = {}) {
 
   app.api(
     '/api/targets',
-    async () => {
+    async (data) => {
       const persisted = getPersistedState();
-      const targets = await buildMergedTargets();
+      const clientId = String(data?.clientId || '').trim() || null;
+      const targets = await buildMergedTargets(null, clientId);
       return {
         ok: true,
         targets,
@@ -504,10 +515,53 @@ export async function startSidecar(options = {}) {
         return {
           ok: true,
           snapshot,
-          targets: await buildMergedTargets(),
+          targets: await buildMergedTargets(null, clientId),
         };
       } catch (err) {
         return jsonError(Response, err.message || 'Failed to connect to serial broker', 502);
+      }
+    },
+    'POST'
+  );
+
+  app.api(
+    '/api/pin',
+    async (data) => {
+      try {
+        const persisted = getPersistedState();
+        const clientId = String(data?.clientId || 'default').trim() || 'default';
+        const targetKey = data?.targetKey ? canonicalTargetKey(data.targetKey) : '';
+        if (!targetKey) {
+          return jsonError(Response, 'Missing targetKey', 400);
+        }
+        const pinned = Boolean(data?.pinned);
+        const activeView = Boolean(data?.activeView);
+        const saved = persisted.targets[targetKey];
+        let portUrl = saved?.portUrl || targetKey;
+        if (/^rfc2217:\/\//i.test(portUrl) && !portUrl.includes('?')) {
+          portUrl = `${portUrl}?ign_set_control`;
+        }
+        const baud = data?.baud ? Number(data.baud) : saved?.baud || DEFAULT_BAUD;
+
+        const res = await streamManager.setPin({
+          targetKey,
+          portUrl,
+          baud,
+          clientId,
+          pinned,
+          activeView,
+          spawnIfMissing: data?.spawnIfMissing !== false,
+        });
+
+        return {
+          ok: true,
+          pinned: res.pinned,
+          attached: res.attached,
+          snapshot: res.snapshot,
+          targets: await buildMergedTargets(null, clientId),
+        };
+      } catch (err) {
+        return jsonError(Response, err.message || 'Failed to update pin state', 502);
       }
     },
     'POST'
@@ -520,14 +574,14 @@ export async function startSidecar(options = {}) {
       const targetKey = data?.targetKey ? canonicalTargetKey(data.targetKey) : '';
 
       if (targetKey) {
-        streamManager.detachClient(targetKey, clientId || null);
+        await streamManager.detachClient(targetKey, clientId || null);
       } else if (clientId) {
-        streamManager.detachClientEverywhere(clientId);
+        streamManager.detachClientEverywhere(clientId, null, { keepPinned: false });
       }
 
       return {
         ok: true,
-        targets: await buildMergedTargets(),
+        targets: await buildMergedTargets(null, clientId || null),
       };
     },
     'POST'
@@ -565,11 +619,12 @@ export async function startSidecar(options = {}) {
       }
 
       try {
+        const clientId = String(data?.clientId || '').trim() || null;
         const result = await streamManager.executeAction(targetKey, action, data || {});
         return {
           ok: true,
           result,
-          targets: await buildMergedTargets(),
+          targets: await buildMergedTargets(null, clientId),
         };
       } catch (err) {
         return jsonError(Response, err.message || `Action '${action}' failed`, 502);

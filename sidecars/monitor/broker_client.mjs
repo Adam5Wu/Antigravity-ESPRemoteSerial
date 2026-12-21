@@ -636,9 +636,10 @@ export class StreamSession {
 
     this.seq = 0;
     this.stateSeq = 1;
+    this.deviceLineCount = 0;
     this.lines = []; // { seq, fullTs, ts, kind, text }
 
-    this.clients = new Map(); // clientId -> lastSeenMs
+    this.clients = new Map(); // clientId -> { lastSeenMs, pinned, activeView, seenDeviceCount }
     this.waiters = new Set(); // () => void
 
     this._socket = null;
@@ -651,10 +652,57 @@ export class StreamSession {
     this._refreshPending = false;
   }
 
-  touchClient(clientId) {
-    if (clientId) {
-      this.clients.set(clientId, Date.now());
+  touchClient(clientId, opts = {}) {
+    if (!clientId) return null;
+    const now = Date.now();
+    let entry = this.clients.get(clientId);
+    if (!entry) {
+      entry = {
+        lastSeenMs: now,
+        pinned: false,
+        activeView: false,
+        seenDeviceCount: this.deviceLineCount,
+      };
+      this.clients.set(clientId, entry);
     }
+    entry.lastSeenMs = now;
+    if (typeof opts.pinned === 'boolean') {
+      entry.pinned = opts.pinned;
+    }
+    if (typeof opts.activeView === 'boolean') {
+      entry.activeView = opts.activeView;
+    }
+    if (entry.activeView || opts.markRead) {
+      entry.seenDeviceCount = this.deviceLineCount;
+    }
+    return entry;
+  }
+
+  refreshClientTimestamp(clientId, nowMs = Date.now()) {
+    if (!clientId) return;
+    const entry = this.clients.get(clientId);
+    if (entry) {
+      entry.lastSeenMs = nowMs;
+    }
+  }
+
+  getClientMeta(clientId) {
+    if (!clientId) return null;
+    const entry = this.clients.get(clientId);
+    if (!entry) return null;
+    return {
+      attached: true,
+      pinned: Boolean(entry.pinned),
+      activeView: Boolean(entry.activeView),
+      unreadCount: entry.activeView ? 0 : Math.max(0, this.deviceLineCount - entry.seenDeviceCount),
+    };
+  }
+
+  isPinnedByAny() {
+    for (const entry of this.clients.values()) {
+      if (entry.pinned) return true;
+    }
+    return false;
   }
 
   removeClient(clientId) {
@@ -663,7 +711,8 @@ export class StreamSession {
   }
 
   pruneExpiredClients(nowMs = Date.now()) {
-    for (const [cid, seenAt] of this.clients.entries()) {
+    for (const [cid, entry] of this.clients.entries()) {
+      const seenAt = typeof entry === 'number' ? entry : entry.lastSeenMs;
       if (nowMs - seenAt > CLIENT_LEASE_TTL_MS) {
         this.clients.delete(cid);
       }
@@ -684,6 +733,14 @@ export class StreamSession {
     this.lines.push(entry);
     if (this.lines.length > MAX_BUFFER_LINES) {
       this.lines.splice(0, this.lines.length - MAX_BUFFER_LINES);
+    }
+    if (entry.kind === 'device') {
+      this.deviceLineCount++;
+      for (const client of this.clients.values()) {
+        if (client.activeView) {
+          client.seenDeviceCount = this.deviceLineCount;
+        }
+      }
     }
     this._notifyWaiters();
   }
@@ -780,7 +837,10 @@ export class StreamSession {
   async _connectLoop(spawnIfMissing) {
     if (this._closed) return;
 
-    let broker = await findActiveBroker(this.targetKey);
+    let broker =
+      this._firstAttach && this.brokerInfo?.ctrl_host && this.brokerInfo?.ctrl_port
+        ? this.brokerInfo
+        : await findActiveBroker(this.targetKey);
     if (!broker && spawnIfMissing && !this._intentionalStop) {
       try {
         broker = await ensureBroker({ portUrl: this.portUrl, baud: this.baud });
@@ -1038,8 +1098,153 @@ export class StreamSession {
 export class BrokerStreamManager {
   constructor() {
     this.sessions = new Map(); // targetKey -> StreamSession
+    this.knownClients = new Set(); // clientId
+    this.clientReadState = new Map(); // clientId -> Map<targetKey, { brokerPid, seenLinesLogged, seenSessionId, seenDeviceCount, seenSeq }>
     this._sweepTimer = setInterval(() => this._sweepIdleSessions(), SWEEP_INTERVAL_MS);
     this._sweepTimer.unref?.();
+  }
+
+  _getReadCursor(clientId, targetKey) {
+    if (!clientId) return null;
+    const map = this.clientReadState.get(clientId);
+    return map ? map.get(targetKey) || null : null;
+  }
+
+  _setReadCursor(clientId, targetKey, cursor) {
+    if (!clientId) return;
+    let map = this.clientReadState.get(clientId);
+    if (!map) {
+      map = new Map();
+      this.clientReadState.set(clientId, map);
+    }
+    map.set(targetKey, cursor);
+  }
+
+  _deleteReadCursor(clientId, targetKey) {
+    if (!clientId) return;
+    const map = this.clientReadState.get(clientId);
+    if (map) {
+      map.delete(targetKey);
+    }
+  }
+
+  async _queryBrokerLinesLogged(broker, timeoutMs = 250) {
+    const fallback = Number(broker?.lines_logged ?? 0);
+    if (!broker?.ctrl_host || !broker?.ctrl_port || broker?.unresponsive || broker?.state === 'unresponsive') {
+      return fallback;
+    }
+    try {
+      const resp = await sendCtrlRequest(broker.ctrl_host, Number(broker.ctrl_port), { cmd: 'ping' }, timeoutMs);
+      if (resp?.ok && typeof resp.lines_logged === 'number') {
+        return resp.lines_logged;
+      }
+    } catch {
+      // Fall back to cached brokerInfo.lines_logged
+    }
+    return fallback;
+  }
+
+  _findUnreadStartSeq(lines, unreadCount, prevSeenSeq = null) {
+    if (unreadCount <= 0 || !Array.isArray(lines) || lines.length === 0) {
+      return null;
+    }
+    if (prevSeenSeq !== null && prevSeenSeq !== undefined) {
+      let firstDeviceSeq = null;
+      for (const entry of lines) {
+        if (entry?.kind === 'device') {
+          if (firstDeviceSeq === null) firstDeviceSeq = entry.seq;
+          if (entry.seq > prevSeenSeq) {
+            return entry.seq;
+          }
+        }
+      }
+      // Only fall back to firstDeviceSeq if the ring buffer rolled past prevSeenSeq
+      if (lines[0].seq > prevSeenSeq) {
+        return firstDeviceSeq;
+      }
+      return null;
+    }
+    let count = 0;
+    let earliestDeviceSeq = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const entry = lines[i];
+      if (entry?.kind === 'device') {
+        earliestDeviceSeq = entry.seq;
+        count++;
+        if (count >= unreadCount) {
+          return entry.seq;
+        }
+      }
+    }
+    return earliestDeviceSeq;
+  }
+
+  async _settleInitialTailReplay(session, expectLines = false) {
+    if (session.state === 'connecting') {
+      await session.waitForUpdate({ sinceSeq: 0, sinceStateSeq: session.stateSeq, waitMs: 350 });
+    }
+    if (!expectLines) return;
+    const deadline = Date.now() + 250;
+    let lastSeq = session.seq;
+    while (Date.now() < deadline) {
+      const remaining = Math.min(30, deadline - Date.now());
+      if (remaining <= 0) break;
+      await session.waitForUpdate({ sinceSeq: lastSeq, sinceStateSeq: session.stateSeq, waitMs: remaining });
+      if (session.seq === lastSeq) {
+        if (session.seq > 0) break;
+      } else {
+        lastSeq = session.seq;
+      }
+    }
+  }
+
+  syncClientReadBaselines(clientId, activeBrokers) {
+    if (!clientId || !Array.isArray(activeBrokers)) return;
+    const brokerByKey = new Map();
+    for (const b of activeBrokers) {
+      if (b?.target_key) brokerByKey.set(b.target_key, b);
+    }
+
+    const isFirstSync = !this.knownClients.has(clientId);
+    if (isFirstSync) {
+      this.knownClients.add(clientId);
+    }
+
+    for (const [key, b] of brokerByKey.entries()) {
+      const session = this.sessions.get(key);
+      const entry =
+        session && !session._closed && session.state !== 'stopped' ? session.clients.get(clientId) : null;
+      const linesLogged = Number(b.lines_logged ?? 0);
+      if (entry?.activeView) {
+        this._setReadCursor(clientId, key, {
+          brokerPid: b.pid ?? null,
+          seenLinesLogged: linesLogged,
+          seenSessionId: session.sessionId,
+          seenDeviceCount: session.deviceLineCount,
+          seenSeq: session.seq,
+        });
+      } else {
+        const cur = this._getReadCursor(clientId, key);
+        if (!cur || cur.brokerPid !== (b.pid ?? null)) {
+          this._setReadCursor(clientId, key, {
+            brokerPid: b.pid ?? null,
+            seenLinesLogged: isFirstSync ? linesLogged : 0,
+            seenSessionId: null,
+            seenDeviceCount: null,
+            seenSeq: null,
+          });
+        }
+      }
+    }
+
+    const clientMap = this.clientReadState.get(clientId);
+    if (clientMap) {
+      for (const key of Array.from(clientMap.keys())) {
+        if (!brokerByKey.has(key)) {
+          clientMap.delete(key);
+        }
+      }
+    }
   }
 
   _sweepIdleSessions() {
@@ -1078,13 +1283,66 @@ export class BrokerStreamManager {
     }
   }
 
+  touchClientPresence(clientId) {
+    if (!clientId) return;
+    const now = Date.now();
+    for (const session of this.sessions.values()) {
+      session.refreshClientTimestamp(clientId, now);
+    }
+  }
+
+  getClientTargetStatus(targetKey, clientId = null, activeBroker = null) {
+    const key = canonicalTargetKey(targetKey);
+    const session = this.sessions.get(key);
+    const hasLiveSession = Boolean(session && !session._closed && session.state !== 'stopped');
+    const cursor = clientId ? this._getReadCursor(clientId, key) : null;
+    const brokerDelta =
+      activeBroker && cursor && cursor.brokerPid === (activeBroker.pid ?? null)
+        ? Math.max(0, Number(activeBroker.lines_logged ?? 0) - cursor.seenLinesLogged)
+        : 0;
+
+    if (hasLiveSession && clientId) {
+      const meta = session.getClientMeta(clientId);
+      if (meta) {
+        return {
+          ...meta,
+          unreadCount: meta.activeView ? 0 : meta.unreadCount,
+        };
+      }
+    }
+    if (!clientId && hasLiveSession) {
+      return {
+        attached: session.clients.size > 0,
+        pinned: session.isPinnedByAny(),
+        unreadCount: 0,
+      };
+    }
+    return {
+      attached: false,
+      pinned: false,
+      unreadCount: activeBroker ? brokerDelta : 0,
+    };
+  }
+
   /**
    * Detach a specific `clientId` from all targets EXCEPT `keepTargetKey` (if provided).
+   * When `keepPinned` is true, pinned sessions remain connected in the background with `activeView: false`.
    */
-  detachClientEverywhere(clientId, keepTargetKey = null) {
+  detachClientEverywhere(clientId, keepTargetKey = null, { keepPinned = false } = {}) {
     if (!clientId) return;
+    const now = Date.now();
     for (const [key, session] of this.sessions.entries()) {
       if (keepTargetKey && key === keepTargetKey) continue;
+      const entry = session.clients.get(clientId);
+      if (!entry) continue;
+      if (keepPinned && entry.pinned) {
+        if (entry.activeView) {
+          entry.activeView = false;
+          entry.seenDeviceCount = session.deviceLineCount;
+        }
+        entry.lastSeenMs = now;
+        continue;
+      }
       const rem = session.removeClient(clientId);
       if (rem === 0) {
         session.destroy();
@@ -1093,11 +1351,22 @@ export class BrokerStreamManager {
     }
   }
 
-  detachClient(targetKey, clientId) {
+  async detachClient(targetKey, clientId) {
     const key = canonicalTargetKey(targetKey);
     const session = this.sessions.get(key);
     if (!session) return { detached: true };
     if (clientId) {
+      const entry = session.clients.get(clientId);
+      if (entry?.activeView) {
+        const exactLines = await this._queryBrokerLinesLogged(session.brokerInfo);
+        this._setReadCursor(clientId, key, {
+          brokerPid: session.brokerInfo?.pid ?? null,
+          seenLinesLogged: exactLines,
+          seenSessionId: null,
+          seenDeviceCount: null,
+          seenSeq: null,
+        });
+      }
       const rem = session.removeClient(clientId);
       if (rem === 0) {
         session.destroy();
@@ -1116,10 +1385,37 @@ export class BrokerStreamManager {
   async connect({ portUrl, targetKey, baud = DEFAULT_BAUD, clientId, spawnIfMissing = true }) {
     const key = canonicalTargetKey(targetKey || portUrl);
     if (!key) throw new Error('Missing targetKey or portUrl');
+    const cid = clientId || 'default';
+    this.knownClients.add(cid);
 
-    // A single UI view watches one active board at a time; release any prior target watch for this view
+    // Snapshot read cursors on any activeView tabs being left before detaching unpinned ones
     if (clientId) {
-      this.detachClientEverywhere(clientId, key);
+      this.touchClientPresence(clientId);
+      for (const [otherKey, otherSess] of this.sessions.entries()) {
+        if (otherKey === key) continue;
+        const otherEntry = otherSess.clients.get(cid);
+        if (!otherEntry?.activeView) continue;
+        if (otherEntry.pinned) {
+          const exactLines = await this._queryBrokerLinesLogged(otherSess.brokerInfo);
+          this._setReadCursor(cid, otherKey, {
+            brokerPid: otherSess.brokerInfo?.pid ?? null,
+            seenLinesLogged: exactLines,
+            seenSessionId: otherSess.sessionId,
+            seenDeviceCount: otherSess.deviceLineCount,
+            seenSeq: otherSess.seq,
+          });
+        } else {
+          const exactLines = await this._queryBrokerLinesLogged(otherSess.brokerInfo);
+          this._setReadCursor(cid, otherKey, {
+            brokerPid: otherSess.brokerInfo?.pid ?? null,
+            seenLinesLogged: exactLines,
+            seenSessionId: null,
+            seenDeviceCount: null,
+            seenSeq: null,
+          });
+        }
+      }
+      this.detachClientEverywhere(clientId, key, { keepPinned: true });
     }
 
     let broker = await findActiveBroker(key);
@@ -1137,6 +1433,23 @@ export class BrokerStreamManager {
       session = null;
     }
 
+    const reusingLiveSession = Boolean(session);
+    const prevCursor = this._getReadCursor(cid, key);
+    const prevEntry = reusingLiveSession ? session.clients.get(cid) : null;
+    const brokerLines = Number(broker.lines_logged ?? 0);
+    const brkUnread =
+      prevCursor && prevCursor.brokerPid === (broker.pid ?? null)
+        ? Math.max(0, brokerLines - prevCursor.seenLinesLogged)
+        : 0;
+    let unreadCount = 0;
+    if (reusingLiveSession && prevEntry && !prevEntry.activeView) {
+      unreadCount = Math.max(0, session.deviceLineCount - prevEntry.seenDeviceCount);
+    } else if (!reusingLiveSession) {
+      unreadCount = brkUnread;
+    }
+    const prevSeenSeq =
+      reusingLiveSession && prevCursor?.seenSessionId === session.sessionId ? prevCursor.seenSeq : null;
+
     if (!session) {
       session = new StreamSession({
         targetKey: key,
@@ -1145,24 +1458,220 @@ export class BrokerStreamManager {
       });
       session.brokerInfo = broker;
       this.sessions.set(key, session);
-      session.touchClient(clientId || 'default');
+      session.touchClient(cid, { activeView: true, markRead: true });
       await session.start({ spawnIfMissing: false });
     } else {
       session.brokerInfo = broker;
-      session.touchClient(clientId || 'default');
+      session.touchClient(cid, { activeView: true, markRead: true });
       session.scheduleStatusRefresh(10);
     }
 
-    // Wait briefly (up to 350ms) for initial tail replay if session just started connecting
-    if (session.state === 'connecting') {
-      await session.waitForUpdate({ sinceSeq: 0, sinceStateSeq: session.stateSeq, waitMs: 350 });
+    await this._settleInitialTailReplay(session, !reusingLiveSession && brokerLines > 0);
+    const unreadStartSeq = this._findUnreadStartSeq(
+      session.lines,
+      unreadCount,
+      reusingLiveSession ? prevSeenSeq : null
+    );
+
+    session.touchClient(cid, { activeView: true, markRead: true });
+    this._setReadCursor(cid, key, {
+      brokerPid: broker.pid ?? null,
+      seenLinesLogged: brokerLines,
+      seenSessionId: session.sessionId,
+      seenDeviceCount: session.deviceLineCount,
+      seenSeq: session.seq,
+    });
+
+    return {
+      ...session.getSnapshot(0),
+      unreadCount,
+      unreadStartSeq,
+    };
+  }
+
+  /**
+   * Pin or unpin a target session for `clientId`.
+   * Pinned sessions remain connected in the background across tab switches and track unread device lines.
+   */
+  async setPin({ portUrl, targetKey, baud = DEFAULT_BAUD, clientId, pinned, activeView = false, spawnIfMissing = true }) {
+    const key = canonicalTargetKey(targetKey || portUrl);
+    if (!key) throw new Error('Missing targetKey or portUrl');
+    const cid = clientId || 'default';
+    this.knownClients.add(cid);
+
+    this.touchClientPresence(cid);
+
+    if (!pinned) {
+      const session = this.sessions.get(key);
+      if (!session || session._closed) {
+        return { targetKey: key, pinned: false, attached: false, snapshot: null };
+      }
+      const entry = session.clients.get(cid);
+      if (!entry) {
+        return { targetKey: key, pinned: false, attached: false, snapshot: null };
+      }
+      entry.pinned = false;
+      if (!entry.activeView) {
+        // Preserve accumulated unread count when handing off from StreamSession to broker.lines_logged
+        const currentUnread = Math.max(0, session.deviceLineCount - entry.seenDeviceCount);
+        const exactLines = await this._queryBrokerLinesLogged(session.brokerInfo);
+        this._setReadCursor(cid, key, {
+          brokerPid: session.brokerInfo?.pid ?? null,
+          seenLinesLogged: Math.max(0, exactLines - currentUnread),
+          seenSessionId: null,
+          seenDeviceCount: null,
+          seenSeq: null,
+        });
+        const rem = session.removeClient(cid);
+        if (rem === 0) {
+          session.destroy();
+          this.sessions.delete(key);
+        }
+        return { targetKey: key, pinned: false, attached: false, snapshot: null };
+      }
+      return { targetKey: key, pinned: false, attached: true, snapshot: null };
     }
 
-    return session.getSnapshot(0);
+    if (activeView) {
+      for (const [otherKey, otherSess] of this.sessions.entries()) {
+        if (otherKey === key) continue;
+        const otherEntry = otherSess.clients.get(cid);
+        if (!otherEntry?.activeView) continue;
+        if (otherEntry.pinned) {
+          const exactLines = await this._queryBrokerLinesLogged(otherSess.brokerInfo);
+          this._setReadCursor(cid, otherKey, {
+            brokerPid: otherSess.brokerInfo?.pid ?? null,
+            seenLinesLogged: exactLines,
+            seenSessionId: otherSess.sessionId,
+            seenDeviceCount: otherSess.deviceLineCount,
+            seenSeq: otherSess.seq,
+          });
+        } else {
+          const exactLines = await this._queryBrokerLinesLogged(otherSess.brokerInfo);
+          this._setReadCursor(cid, otherKey, {
+            brokerPid: otherSess.brokerInfo?.pid ?? null,
+            seenLinesLogged: exactLines,
+            seenSessionId: null,
+            seenDeviceCount: null,
+            seenSeq: null,
+          });
+        }
+      }
+      this.detachClientEverywhere(cid, key, { keepPinned: true });
+    }
+
+    let broker = await findActiveBroker(key);
+    if (broker && (broker.unresponsive || broker.state === 'unresponsive')) {
+      throw new Error(`Broker for '${key}' is unresponsive; click Stop to terminate and clean up`);
+    }
+    if (!broker && spawnIfMissing) {
+      broker = await ensureBroker({ portUrl: portUrl || key, baud });
+    }
+    if (!broker) {
+      throw new Error(`No active serial monitor broker for '${key}'`);
+    }
+
+    let session = this.sessions.get(key);
+    if (session && (session._closed || session.state === 'stopped')) {
+      session.destroy();
+      this.sessions.delete(key);
+      session = null;
+    }
+
+    const reusingLiveSession = Boolean(session);
+    const prevCursor = this._getReadCursor(cid, key);
+    const brokerLines = Number(broker.lines_logged ?? 0);
+    const existingEntry = reusingLiveSession ? session.clients.get(cid) : null;
+    const brkUnread =
+      prevCursor && prevCursor.brokerPid === (broker.pid ?? null)
+        ? Math.max(0, brokerLines - prevCursor.seenLinesLogged)
+        : 0;
+    let unreadCount = 0;
+    if (activeView) {
+      if (reusingLiveSession && existingEntry && !existingEntry.activeView) {
+        unreadCount = Math.max(0, session.deviceLineCount - existingEntry.seenDeviceCount);
+      } else if (!reusingLiveSession) {
+        unreadCount = brkUnread;
+      }
+    }
+    const prevSeenSeq =
+      reusingLiveSession && prevCursor?.seenSessionId === session.sessionId ? prevCursor.seenSeq : null;
+
+    if (!session) {
+      session = new StreamSession({
+        targetKey: key,
+        portUrl: broker.port_url || portUrl || key,
+        baud: broker.baud || baud,
+      });
+      session.brokerInfo = broker;
+      this.sessions.set(key, session);
+      session.touchClient(cid, { pinned: true, activeView: Boolean(activeView), markRead: true });
+      await session.start({ spawnIfMissing: false });
+    } else {
+      session.brokerInfo = broker;
+      const existingActive = Boolean(existingEntry?.activeView);
+      session.touchClient(cid, { pinned: true, activeView: Boolean(activeView) || existingActive, markRead: true });
+      session.scheduleStatusRefresh(10);
+    }
+
+    if (activeView) {
+      await this._settleInitialTailReplay(session, !reusingLiveSession && brokerLines > 0);
+      const unreadStartSeq = this._findUnreadStartSeq(
+        session.lines,
+        unreadCount,
+        reusingLiveSession ? prevSeenSeq : null
+      );
+      session.touchClient(cid, { markRead: true });
+      this._setReadCursor(cid, key, {
+        brokerPid: broker.pid ?? null,
+        seenLinesLogged: brokerLines,
+        seenSessionId: session.sessionId,
+        seenDeviceCount: session.deviceLineCount,
+        seenSeq: session.seq,
+      });
+      return {
+        targetKey: key,
+        pinned: true,
+        attached: true,
+        snapshot: {
+          ...session.getSnapshot(0),
+          unreadCount,
+          unreadStartSeq,
+        },
+      };
+    }
+
+    await this._settleInitialTailReplay(session, !reusingLiveSession && brokerLines > 0);
+    if (!reusingLiveSession) {
+      const ent = session.clients.get(cid);
+      if (ent) {
+        ent.seenDeviceCount = Math.max(0, session.deviceLineCount - brkUnread);
+      }
+      const firstUnreadSeq =
+        brkUnread > 0 ? this._findUnreadStartSeq(session.lines, brkUnread, null) : null;
+      const preservedSeenSeq =
+        brkUnread === 0 ? session.seq : firstUnreadSeq !== null ? firstUnreadSeq - 1 : session.seq;
+      this._setReadCursor(cid, key, {
+        brokerPid: broker.pid ?? null,
+        seenLinesLogged: Math.max(0, brokerLines - brkUnread),
+        seenSessionId: session.sessionId,
+        seenDeviceCount: ent ? ent.seenDeviceCount : session.deviceLineCount,
+        seenSeq: preservedSeenSeq,
+      });
+    }
+
+    return {
+      targetKey: key,
+      pinned: true,
+      attached: true,
+      snapshot: null,
+    };
   }
 
   async poll({ targetKey, clientId, sinceSeq = 0, sinceStateSeq = 0, waitMs = 10_000 }) {
     const key = canonicalTargetKey(targetKey);
+    const cid = clientId || 'default';
+    this.touchClientPresence(cid);
     const session = this.sessions.get(key);
     if (!session || session._closed) {
       const liveBroker = await findActiveBroker(key);
@@ -1179,7 +1688,7 @@ export class BrokerStreamManager {
       };
     }
 
-    session.touchClient(clientId || 'default');
+    session.touchClient(cid, { activeView: true, markRead: true });
     return session.waitForUpdate({
       sinceSeq: Number(sinceSeq) || 0,
       sinceStateSeq: Number(sinceStateSeq) || 0,

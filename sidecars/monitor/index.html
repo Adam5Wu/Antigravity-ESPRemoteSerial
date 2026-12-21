@@ -153,8 +153,9 @@
             Mark
           </button>
         </div>
-        <button id="btn-stop" type="button" class="ctrl-btn ctrl-stop" title="Stop background broker daemon and release remote port">
-          Stop
+        <button id="btn-stop" type="button" class="ctrl-btn ctrl-stop confirm-btn" title="Stop background broker daemon and release remote port (click twice to confirm)">
+          <span class="confirm-progress" aria-hidden="true"></span>
+          <span id="btn-stop-label" class="confirm-label" data-idle-label="Stop">Stop</span>
         </button>
       </div>
 

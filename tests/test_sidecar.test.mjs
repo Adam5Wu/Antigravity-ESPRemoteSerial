@@ -577,7 +577,7 @@ test('app.js recovers from stopped state on refreshTargets when external streami
       },
       dispatch: async (type, ev = {}) => {
         for (const fn of listeners.get(type) || []) {
-          await fn({ preventDefault: () => {}, ...ev });
+          await fn({ preventDefault: () => {}, stopPropagation: () => {}, ...ev });
         }
       },
     };
@@ -706,11 +706,19 @@ test('app.js recovers from stopped state on refreshTargets when external streami
     vm.runInNewContext(appJsCode, sandbox, { filename: 'app.js' });
     await new Promise((r) => setTimeout(r, 20));
 
-    // Attach to initial broker, then click Stop -> Idle / Start / Saved / Stop disabled
+    // Attach to initial broker, then two-click Stop -> Idle / Start / Saved / Stop disabled
     await getEl('btn-attach').dispatch('click');
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(getEl('status-text').textContent, 'Streaming');
 
+    // First click arms confirmation without stopping
+    await getEl('btn-stop').dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(getEl('status-text').textContent, 'Streaming');
+    assert.equal(getEl('btn-stop').classList.contains('armed'), true);
+
+    // Second click after 250ms guard confirms stop
+    await new Promise((r) => setTimeout(r, 270));
     await getEl('btn-stop').dispatch('click');
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(getEl('status-text').textContent, 'Idle');
@@ -1322,7 +1330,7 @@ test('app.js preserves target chip order when attaching/switching and persists s
       },
       dispatch: async (type, ev = {}) => {
         for (const fn of listeners.get(type) || []) {
-          await fn({ preventDefault: () => {}, ...ev });
+          await fn({ preventDefault: () => {}, stopPropagation: () => {}, ...ev });
         }
       },
     };
@@ -1504,5 +1512,911 @@ test('app.js preserves target chip order when attaching/switching and persists s
     assert.deepEqual(sortPosts[1], { sortBy: 'nickname', sortDir: 'desc' });
   } finally {
     for (const t of timers) clearTimeout(t);
+  }
+});
+
+test('BrokerStreamManager preserves pinned sessions across tab switches, tracks unread device lines, and detaches on hide', async () => {
+  const mgr = new BrokerStreamManager();
+  const keyA = 'rfc2217://127.0.0.1:4101';
+  const keyB = 'rfc2217://127.0.0.1:4102';
+  const keyC = 'rfc2217://127.0.0.1:4103';
+  const cid = 'ui_pin_test';
+
+  function makeLiveSession(key) {
+    const s = new StreamSession({ targetKey: key, portUrl: `${key}?ign_set_control`, baud: 74880 });
+    s.state = 'attached';
+    s.brokerInfo = { pid: 100, state: 'streaming', baud: 74880, watcher_count: 1 };
+    mgr.sessions.set(key, s);
+    return s;
+  }
+
+  try {
+    const sA = makeLiveSession(keyA);
+    const sB = makeLiveSession(keyB);
+    const sC = makeLiveSession(keyC);
+
+    // Attach A as pinned activeView, C as unpinned activeView
+    sA.touchClient(cid, { pinned: true, activeView: true, markRead: true });
+    sC.touchClient(cid, { pinned: false, activeView: true, markRead: true });
+
+    // Switching to B keeps pinned A (moved to background) and detaches unpinned C
+    mgr.detachClientEverywhere(cid, keyB, { keepPinned: true });
+    sB.touchClient(cid, { activeView: true, markRead: true });
+
+    assert.equal(mgr.sessions.has(keyA), true, 'pinned A must remain in sessions');
+    assert.equal(mgr.sessions.has(keyC), false, 'unpinned C must be detached and removed');
+    assert.deepEqual(mgr.getClientTargetStatus(keyA, cid), {
+      attached: true,
+      pinned: true,
+      activeView: false,
+      unreadCount: 0,
+    });
+
+    // General unread baseline sync tracks unpinned active brokers by lines_logged
+    mgr.syncClientReadBaselines(cid, [
+      { target_key: keyC, pid: 300, lines_logged: 5 },
+      { target_key: keyB, pid: 200, lines_logged: 1 },
+    ]);
+    assert.equal(
+      mgr.getClientTargetStatus(keyC, cid, { target_key: keyC, pid: 300, lines_logged: 5 }).unreadCount,
+      0
+    );
+    assert.equal(
+      mgr.getClientTargetStatus(keyC, cid, { target_key: keyC, pid: 300, lines_logged: 12 }).unreadCount,
+      7
+    );
+    // On a subsequent sync, a brand-new broker PID starts at seenLinesLogged = 0 so its new lines count as unread
+    mgr.syncClientReadBaselines(cid, [{ target_key: keyC, pid: 301, lines_logged: 4 }]);
+    assert.equal(
+      mgr.getClientTargetStatus(keyC, cid, { target_key: keyC, pid: 301, lines_logged: 4 }).unreadCount,
+      4
+    );
+
+    // Meta and mark lines on background pinned A do not increment unreadCount; device lines do
+    sA._pushLine({ seq: ++sA.seq, fullTs: '', ts: '00:00:01.000', kind: 'meta', text: 'notice' });
+    sA._pushLine({ seq: ++sA.seq, fullTs: '', ts: '00:00:01.100', kind: 'mark', text: 'checkpoint' });
+    sA._pushLine({ seq: ++sA.seq, fullTs: '', ts: '00:00:01.200', kind: 'device', text: 'hello 1' });
+    sA._pushLine({ seq: ++sA.seq, fullTs: '', ts: '00:00:01.300', kind: 'device', text: 'hello 2' });
+    assert.equal(mgr.getClientTargetStatus(keyA, cid).unreadCount, 2);
+
+    // Unpinning background pinned A hands off accumulated unread count (2) to clientReadState
+    sA.brokerInfo = { pid: 100, state: 'streaming', baud: 74880, watcher_count: 1, lines_logged: 10 };
+    const unpinHandoff = await mgr.setPin({ targetKey: keyA, clientId: cid, pinned: false, activeView: false });
+    assert.equal(unpinHandoff.pinned, false);
+    assert.equal(unpinHandoff.attached, false);
+    assert.equal(
+      mgr.getClientTargetStatus(keyA, cid, { target_key: keyA, pid: 100, lines_logged: 10 }).unreadCount,
+      2
+    );
+    assert.equal(
+      mgr.getClientTargetStatus(keyA, cid, { target_key: keyA, pid: 100, lines_logged: 13 }).unreadCount,
+      5
+    );
+
+    // _findUnreadStartSeq locates the exact first unread device line
+    const sampleLines = [
+      { seq: 1, kind: 'device', text: 'old' },
+      { seq: 2, kind: 'meta', text: 'meta' },
+      { seq: 3, kind: 'device', text: 'new 1' },
+      { seq: 4, kind: 'device', text: 'new 2' },
+    ];
+    assert.equal(mgr._findUnreadStartSeq(sampleLines, 2, null), 3);
+    assert.equal(mgr._findUnreadStartSeq(sampleLines, 2, 1), 3);
+
+    // Re-attach A pinned in background for TTL sweep checks
+    const sA3 = makeLiveSession(keyA);
+    sA3.touchClient(cid, { pinned: true, activeView: false, markRead: true });
+
+    // Device lines on activeView B stay at 0 unread
+    sB._pushLine({ seq: ++sB.seq, fullTs: '', ts: '00:00:01.400', kind: 'device', text: 'active line' });
+    assert.equal(mgr.getClientTargetStatus(keyB, cid).unreadCount, 0);
+
+    // Presence refresh keeps background pinned A alive past TTL during _sweepIdleSessions()
+    sA3.clients.get(cid).lastSeenMs = Date.now() - 20_000;
+    mgr.touchClientPresence(cid);
+    mgr._sweepIdleSessions();
+    assert.equal(mgr.sessions.has(keyA), true, 'touchClientPresence must refresh pinned session lease');
+
+    // Without presence refresh, expired clients are swept
+    sA3.clients.get(cid).lastSeenMs = Date.now() - 20_000;
+    mgr._sweepIdleSessions();
+    assert.equal(mgr.sessions.has(keyA), false, 'stale pinned session must expire after TTL without presence');
+
+    // Re-attach A pinned in background, verify switching back clears unread while keeping pin
+    const sA2 = makeLiveSession(keyA);
+    sA2.touchClient(cid, { pinned: true, activeView: false, markRead: true });
+    sA2._pushLine({ seq: ++sA2.seq, fullTs: '', ts: '00:00:02.000', kind: 'device', text: 'bg line' });
+    assert.equal(mgr.getClientTargetStatus(keyA, cid).unreadCount, 1);
+
+    mgr.detachClientEverywhere(cid, keyA, { keepPinned: true });
+    sA2.touchClient(cid, { activeView: true, markRead: true });
+    assert.deepEqual(mgr.getClientTargetStatus(keyA, cid), {
+      attached: true,
+      pinned: true,
+      activeView: true,
+      unreadCount: 0,
+    });
+
+    // Unpinning an activeView keeps it attached until tab switch
+    const unpinActive = await mgr.setPin({ targetKey: keyA, clientId: cid, pinned: false, activeView: true });
+    assert.equal(unpinActive.pinned, false);
+    assert.equal(unpinActive.attached, true);
+    assert.equal(mgr.sessions.has(keyA), true);
+
+    // Unpinning a background target detaches and destroys it immediately
+    sA2.touchClient(cid, { pinned: true, activeView: false, markRead: true });
+    const unpinBg = await mgr.setPin({ targetKey: keyA, clientId: cid, pinned: false, activeView: false });
+    assert.equal(unpinBg.pinned, false);
+    assert.equal(unpinBg.attached, false);
+    assert.equal(mgr.sessions.has(keyA), false);
+
+    // detachClientEverywhere with keepPinned: false tears down pinned sessions (panel-hide / pagehide)
+    const sB2 = makeLiveSession(keyB);
+    sB2.touchClient(cid, { pinned: true, activeView: false, markRead: true });
+    mgr.detachClientEverywhere(cid, null, { keepPinned: false });
+    assert.equal(mgr.sessions.has(keyB), false, 'panel-hide detach must close pinned sessions too');
+  } finally {
+    mgr.closeAll();
+  }
+});
+
+test('POST /api/pin validates input, preserves pin across /api/connect, and surfaces pinned/unreadCount on GET /api/targets', async () => {
+  const { root, appData } = createTempEnv();
+  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const py = findPython();
+
+  const mockSockets = new Set();
+  const trackMockSrv = (srv) =>
+    srv.on('connection', (sock) => {
+      mockSockets.add(sock);
+      sock.on('close', () => mockSockets.delete(sock));
+      sock.on('error', () => {});
+    });
+  const mockSrvA = net.createServer();
+  const mockSrvB = net.createServer();
+  trackMockSrv(mockSrvA);
+  trackMockSrv(mockSrvB);
+  await new Promise((r) => mockSrvA.listen(0, '127.0.0.1', r));
+  await new Promise((r) => mockSrvB.listen(0, '127.0.0.1', r));
+  const portUrlA = `rfc2217://127.0.0.1:${mockSrvA.address().port}?ign_set_control`;
+  const portUrlB = `rfc2217://127.0.0.1:${mockSrvB.address().port}?ign_set_control`;
+  const keyA = canonicalTargetKey(portUrlA);
+  const keyB = canonicalTargetKey(portUrlB);
+  const clientId = 'ui_http_pin_test';
+  let handle = null;
+
+  try {
+    process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
+    delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+
+    execFileSync(py, [SERIAL_MONITOR_PY, 'ensure', '--port', portUrlA, '--idle-timeout', '30'], {
+      env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData },
+      windowsHide: true,
+      timeout: 15_000,
+    });
+    execFileSync(py, [SERIAL_MONITOR_PY, 'ensure', '--port', portUrlB, '--idle-timeout', '30'], {
+      env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData },
+      windowsHide: true,
+      timeout: 15_000,
+    });
+
+    handle = await startSidecar({ webPort: 0, uiToken: 'pin-tok' });
+    const baseUrl = `http://127.0.0.1:${handle.webPort}`;
+    const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': 'pin-tok' };
+
+    // 1. Missing targetKey -> 400
+    const badRes = await fetch(`${baseUrl}/api/pin`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ clientId, pinned: true }),
+    });
+    assert.equal(badRes.status, 400);
+
+    // 2. Pin target A while viewing it
+    const pinRes = await fetch(`${baseUrl}/api/pin`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ targetKey: keyA, clientId, pinned: true, activeView: true, spawnIfMissing: false }),
+    });
+    assert.equal(pinRes.status, 200);
+    const pinJson = await pinRes.json();
+    assert.equal(pinJson.ok, true);
+    assert.equal(pinJson.pinned, true);
+    assert.equal(pinJson.attached, true);
+    assert.ok(pinJson.snapshot);
+
+    // 3. Connect to target B -> A stays pinned & attached in background
+    const connB = await fetch(`${baseUrl}/api/connect`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ targetKey: keyB, clientId, spawnIfMissing: false }),
+    });
+    assert.equal(connB.status, 200);
+    const connBJson = await connB.json();
+    const tgtAAfterSwitch = connBJson.targets.find((t) => t.targetKey === keyA);
+    const tgtBAfterSwitch = connBJson.targets.find((t) => t.targetKey === keyB);
+    assert.equal(tgtAAfterSwitch.pinned, true);
+    assert.equal(tgtAAfterSwitch.uiAttached, true);
+    assert.equal(tgtBAfterSwitch.pinned, false);
+    assert.equal(tgtBAfterSwitch.uiAttached, true);
+
+    // 4. Push synthetic device lines on background pinned A and verify GET /api/targets?clientId=... returns unreadCount
+    const sessA = mainStreamManager.sessions.get(keyA);
+    assert.ok(sessA);
+    sessA._pushLine({ seq: ++sessA.seq, fullTs: '', ts: '00:00:01.000', kind: 'device', text: 'line 1' });
+    sessA._pushLine({ seq: ++sessA.seq, fullTs: '', ts: '00:00:01.100', kind: 'device', text: 'line 2' });
+
+    const tgtsRes = await fetch(`${baseUrl}/api/targets?clientId=${encodeURIComponent(clientId)}`, {
+      headers: { 'x-sidecar-token': 'pin-tok' },
+    });
+    assert.equal(tgtsRes.status, 200);
+    const tgtsJson = await tgtsRes.json();
+    const tgtACheck = tgtsJson.targets.find((t) => t.targetKey === keyA);
+    assert.equal(tgtACheck.pinned, true);
+    assert.equal(tgtACheck.unreadCount, 2);
+
+    // 5. Unpin background A -> detached immediately
+    const unpinRes = await fetch(`${baseUrl}/api/pin`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ targetKey: keyA, clientId, pinned: false, activeView: false }),
+    });
+    assert.equal(unpinRes.status, 200);
+    const unpinJson = await unpinRes.json();
+    assert.equal(unpinJson.pinned, false);
+    assert.equal(unpinJson.attached, false);
+    const tgtAUnpinned = unpinJson.targets.find((t) => t.targetKey === keyA);
+    assert.equal(tgtAUnpinned.pinned, false);
+    assert.equal(tgtAUnpinned.uiAttached, false);
+    assert.equal(tgtAUnpinned.unreadCount, 0);
+  } finally {
+    if (handle) await handle.close();
+    mainStreamManager.closeAll();
+    for (const url of [portUrlA, portUrlB]) {
+      try {
+        execFileSync(py, [SERIAL_MONITOR_PY, 'stop', '--port', url], {
+          env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData },
+          windowsHide: true,
+          timeout: 5_000,
+        });
+      } catch {
+        // already stopped
+      }
+    }
+    for (const sock of mockSockets) {
+      sock.destroy();
+    }
+    mockSockets.clear();
+    await new Promise((r) => mockSrvA.close(r));
+    await new Promise((r) => mockSrvB.close(r));
+    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
+    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('app.js renders pinned tabs, Option B unread counter pills (1..99, 99+), handles pin toggle/contextmenu, and detaches all on hide', async () => {
+  const appJsCode = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
+  const key1 = 'rfc2217://192.168.56.40:3030';
+  const key2 = 'rfc2217://192.168.56.40:3040';
+  const key3 = 'rfc2217://192.168.56.40:3050';
+
+  function makeClassList(initial = []) {
+    const set = new Set(initial);
+    return {
+      add: (...cls) => cls.forEach((c) => set.add(c)),
+      remove: (...cls) => cls.forEach((c) => set.delete(c)),
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (set.has(c)) set.delete(c);
+          else set.add(c);
+        } else if (force) set.add(c);
+        else set.delete(c);
+      },
+      contains: (c) => set.has(c),
+      toString: () => Array.from(set).join(' '),
+    };
+  }
+
+  function makeElement(tag = 'div', id = '') {
+    const listeners = new Map();
+    const children = [];
+    const attrs = new Map();
+    let _text = '';
+    let _className = '';
+    let _classList = makeClassList();
+    const el = {
+      tagName: tag.toUpperCase(),
+      id,
+      title: '',
+      value: '',
+      disabled: false,
+      style: {},
+      dataset: {},
+      clientWidth: 800,
+      clientHeight: 600,
+      scrollTop: 0,
+      scrollHeight: 0,
+      children,
+      get textContent() {
+        return _text;
+      },
+      set textContent(val) {
+        _text = String(val ?? '');
+        if (_text === '') children.length = 0;
+      },
+      get childElementCount() {
+        return children.length;
+      },
+      get firstElementChild() {
+        return children[0] || null;
+      },
+      get className() {
+        return _className;
+      },
+      set className(val) {
+        _className = String(val || '');
+        _classList = makeClassList(_className.split(/\s+/).filter(Boolean));
+      },
+      get classList() {
+        return {
+          add: (...cls) => {
+            _classList.add(...cls);
+            _className = _classList.toString();
+          },
+          remove: (...cls) => {
+            _classList.remove(...cls);
+            _className = _classList.toString();
+          },
+          toggle: (c, f) => {
+            _classList.toggle(c, f);
+            _className = _classList.toString();
+          },
+          contains: (c) => _classList.contains(c),
+        };
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k),
+      appendChild: (node) => {
+        if (node && node._isFragment) {
+          children.push(...node.children);
+        } else {
+          children.push(node);
+        }
+        return node;
+      },
+      remove: () => {},
+      querySelector: () => null,
+      focus: () => {},
+      select: () => {},
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch: async (type, ev = {}) => {
+        for (const fn of listeners.get(type) || []) {
+          await fn({ preventDefault: () => {}, stopPropagation: () => {}, ...ev });
+        }
+      },
+    };
+    return el;
+  }
+
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeElement('div', id));
+    return elements.get(id);
+  };
+  for (const id of [
+    'header-badge', 'target-row', 'target-strip', 'target-sort', 'sort-key-label', 'sort-key-select', 'sort-dir-btn',
+    'empty-state', 'monitor-section', 'status-pill', 'status-text', 'endpoint-summary', 'telemetry-label',
+    'btn-attach', 'btn-reboot', 'btn-pause', 'btn-mark', 'btn-stop', 'btn-stop-label',
+    'mark-form', 'mark-input', 'mark-cancel', 'target-drawer', 'toggle-drawer-btn', 'edit-target-btn',
+    'edit-prev-key', 'cfg-host', 'cfg-port', 'cfg-port-sep', 'cfg-baud-select', 'cfg-baud-custom',
+    'cfg-nickname', 'cfg-delete-btn', 'cfg-cancel-btn', 'cfg-save-btn', 'cfg-connect-btn',
+    'filter-input', 'filter-count', 'filter-clear', 'toggle-filter', 'toggle-ts', 'toggle-wrap',
+    'btn-clear', 'log-viewport', 'follow-pill', 'toast', 'refresh-btn',
+  ]) {
+    getEl(id);
+  }
+  getEl('btn-stop-label').textContent = 'Stop';
+
+  let targets = [
+    {
+      targetKey: key1,
+      portUrl: `${key1}?ign_set_control`,
+      isRemote: true,
+      host: '192.168.56.40',
+      port: 3030,
+      displayEndpoint: '192.168.56.40:3030',
+      configuredBaud: 74880,
+      nickname: 'Bench',
+      saved: true,
+      active: true,
+      uiAttached: false,
+      pinned: false,
+      unreadCount: 0,
+      broker: { pid: 1001, state: 'streaming', baud: 74880, watcherCount: 1, watchers: [], bytesRx: 10, linesLogged: 1 },
+    },
+    {
+      targetKey: key2,
+      portUrl: `${key2}?ign_set_control`,
+      isRemote: true,
+      host: '192.168.56.40',
+      port: 3040,
+      displayEndpoint: '192.168.56.40:3040',
+      configuredBaud: 74880,
+      nickname: 'Living',
+      saved: true,
+      active: true,
+      uiAttached: false,
+      pinned: false,
+      unreadCount: 42,
+      broker: { pid: 1002, state: 'streaming', baud: 74880, watcherCount: 1, watchers: [], bytesRx: 20, linesLogged: 42 },
+    },
+    {
+      targetKey: key3,
+      portUrl: `${key3}?ign_set_control`,
+      isRemote: true,
+      host: '192.168.56.40',
+      port: 3050,
+      displayEndpoint: '192.168.56.40:3050',
+      configuredBaud: 74880,
+      nickname: 'Kitchen',
+      saved: true,
+      active: true,
+      uiAttached: true,
+      pinned: true,
+      unreadCount: 120,
+      broker: { pid: 1003, state: 'reconnecting', baud: 74880, watcherCount: 1, watchers: [], bytesRx: 30, linesLogged: 120 },
+    },
+  ];
+
+  const pinPosts = [];
+  const detachPosts = [];
+  const actionPosts = [];
+  const docListeners = new Map();
+
+  const mockFetch = async (path, options = {}) => {
+    const urlPath = String(path).split('?')[0];
+    if (urlPath === '/api/targets') {
+      return { ok: true, status: 200, json: async () => ({ ok: true, targets, lastSelectedTargetKey: key1 }) };
+    }
+    if (urlPath === '/api/pin') {
+      const body = JSON.parse(options.body || '{}');
+      pinPosts.push(body);
+      targets = targets.map((t) =>
+        t.targetKey === body.targetKey
+          ? { ...t, pinned: body.pinned, unreadCount: body.pinned ? t.unreadCount : 0 }
+          : t
+      );
+      return { ok: true, status: 200, json: async () => ({ ok: true, pinned: body.pinned, attached: true, targets, snapshot: null }) };
+    }
+    if (urlPath === '/api/connect') {
+      const body = JSON.parse(options.body || '{}');
+      const prevUnread = targets.find((t) => t.targetKey === body.targetKey)?.unreadCount || 0;
+      targets = targets.map((t) => (t.targetKey === body.targetKey ? { ...t, unreadCount: 0 } : t));
+      const snapLines =
+        body.targetKey === key3
+          ? [
+              { seq: 1, fullTs: '', ts: '00:00:01.000', kind: 'device', text: 'older line' },
+              { seq: 2, fullTs: '', ts: '00:00:02.000', kind: 'device', text: 'first unread' },
+              { seq: 3, fullTs: '', ts: '00:00:03.000', kind: 'device', text: 'second unread' },
+            ]
+          : [];
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          targets,
+          snapshot: {
+            targetKey: body.targetKey,
+            sessionId: `s_${body.targetKey}`,
+            streamState: 'attached',
+            stateSeq: 1,
+            seq: snapLines.length,
+            unreadCount: prevUnread,
+            unreadStartSeq: body.targetKey === key3 ? 2 : null,
+            lines: snapLines,
+            broker: targets[1].broker,
+          },
+        }),
+      };
+    }
+    if (urlPath === '/api/detach') {
+      const body = JSON.parse(options.body || '{}');
+      detachPosts.push(body);
+      if (!body.targetKey) {
+        targets = targets.map((t) => ({ ...t, pinned: false, uiAttached: false, unreadCount: 0 }));
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, targets }) };
+    }
+    if (urlPath === '/api/action') {
+      const body = JSON.parse(options.body || '{}');
+      actionPosts.push(body);
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: { ok: true }, targets }) };
+    }
+    if (urlPath === '/api/stream') {
+      return await new Promise((resolve) => {
+        if (options.signal) {
+          options.signal.addEventListener('abort', () => {
+            resolve({ ok: true, status: 200, json: async () => ({ ok: true, streamState: 'detached', stateSeq: 2, seq: 1, lines: [] }) });
+          });
+        }
+      });
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, targets }) };
+  };
+
+  const doc = {
+    documentElement: makeElement('html', 'html'),
+    visibilityState: 'visible',
+    activeElement: null,
+    getElementById: getEl,
+    createElement: (tag) => makeElement(tag),
+    createDocumentFragment: () => ({ _isFragment: true, children: [], appendChild(n) { this.children.push(n); return n; } }),
+    createTextNode: (t) => ({ textContent: t }),
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+  };
+
+  const pendingTimeouts = [];
+  const sandbox = {
+    document: doc,
+    window: { sidecar: { fetch: mockFetch }, addEventListener: () => {} },
+    getComputedStyle: () => ({ color: 'rgb(255, 255, 255)' }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    setTimeout: (fn, ms) => {
+      // Short-circuit the 3000ms auto-hide timer so the test runs fast
+      const t = setTimeout(fn, ms === 3000 ? 15 : ms);
+      pendingTimeouts.push(t);
+      return t;
+    },
+    clearTimeout,
+    setInterval: () => 0,
+    URLSearchParams,
+    AbortController,
+    Headers,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Math,
+    Date,
+    RegExp,
+    JSON,
+    Promise,
+    Set,
+    Error,
+    Intl,
+  };
+
+  try {
+    vm.runInNewContext(appJsCode, sandbox, { filename: 'app.js' });
+    await new Promise((r) => setTimeout(r, 25));
+
+    const chips = () => getEl('target-strip').children;
+    const findPill = (chip) => chip.children.find((c) => String(c.className).includes('chip-unread-pill'));
+    const findStatusBtn = (chip) => chip.children.find((c) => String(c.className).includes('chip-status'));
+
+    // Verify Option B unread pills on BOTH unpinned (Living) and pinned (Kitchen) active background chips
+    assert.equal(chips()[0].classList.contains('pinned'), false);
+    assert.equal(findPill(chips()[0]), undefined);
+    assert.equal(findStatusBtn(chips()[0]).title, 'Pin to persist connection');
+    assert.match(findStatusBtn(chips()[0]).innerHTML || '', /chip-pin-svg/);
+
+    assert.equal(chips()[1].classList.contains('pinned'), false);
+    const pillLiving = findPill(chips()[1]);
+    assert.ok(pillLiving, 'unpinned active background board must still display unread pill');
+    assert.equal(pillLiving.textContent, '42');
+    assert.match(pillLiving.className, /\bstreaming\b/);
+    assert.match(chips()[1].title, /42 new messages/);
+
+    assert.equal(chips()[2].classList.contains('pinned'), true);
+    assert.equal(findStatusBtn(chips()[2]).title, 'Click to unpin');
+    const pillKitchen = findPill(chips()[2]);
+    assert.ok(pillKitchen);
+    assert.equal(pillKitchen.textContent, '99+');
+    assert.match(pillKitchen.className, /\breconnecting\b/);
+    assert.match(chips()[2].title, /120 new messages/);
+
+    // Clicking tab-integrated .chip-status pins Bench in place
+    await findStatusBtn(chips()[0]).dispatch('click');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(pinPosts[0].targetKey, key1);
+    assert.equal(pinPosts[0].pinned, true);
+    assert.equal(pinPosts[0].activeView, true);
+    assert.equal(chips()[0].classList.contains('pinned'), true);
+
+    // Clicking .chip-status on pinned Kitchen unpins it without switching tabs
+    await findStatusBtn(chips()[2]).dispatch('click');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(pinPosts[1].targetKey, key3);
+    assert.equal(pinPosts[1].pinned, false);
+    assert.equal(pinPosts[1].activeView, false);
+
+    // Restore Kitchen unread for dashed divider check, then click Kitchen tab body
+    targets[2] = { ...targets[2], unreadCount: 120 };
+    await chips()[2].dispatch('click');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(findPill(chips()[2]), undefined);
+    const vpChildren = getEl('log-viewport').children;
+    const divIdx = vpChildren.findIndex((c) => String(c.className).includes('unread-divider'));
+    assert.equal(divIdx, 1, 'dashed unread divider should be inserted right before first unread line (seq=2)');
+
+    // Two-click Stop guard: 1st click arms, immediate 2nd click (<250ms) ignored, tab switch disarms
+    await getEl('btn-stop').dispatch('click');
+    assert.equal(getEl('btn-stop').classList.contains('armed'), true);
+    assert.equal(getEl('btn-stop-label').textContent, 'Confirm');
+    await getEl('btn-stop').dispatch('click'); // guarded (<250ms)
+    assert.equal(actionPosts.length, 0);
+    await chips()[0].dispatch('click'); // switching tabs disarms
+    assert.equal(getEl('btn-stop').classList.contains('armed'), false);
+    assert.equal(getEl('btn-stop-label').textContent, 'Stop');
+
+    // Hide pane -> sends POST /api/detach with { clientId } ONLY (no targetKey)
+    doc.visibilityState = 'hidden';
+    for (const fn of docListeners.get('visibilitychange') || []) fn();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(detachPosts.length, 1);
+    assert.ok(detachPosts[0].clientId);
+    assert.equal(detachPosts[0].targetKey, undefined);
+  } finally {
+    for (const t of pendingTimeouts) clearTimeout(t);
+  }
+});
+
+test('unread regression: switching B->C preserves background pinned A unread count, and _findUnreadStartSeq returns null when no newer lines exist', async () => {
+  const mgr = new BrokerStreamManager();
+  const keyA = 'rfc2217://127.0.0.1:4201';
+  const keyB = 'rfc2217://127.0.0.1:4202';
+  const keyC = 'rfc2217://127.0.0.1:4203';
+  const cid = 'ui_regress';
+
+  function makeLive(key, pid, linesLogged = 0) {
+    const s = new StreamSession({ targetKey: key, portUrl: `${key}?ign_set_control`, baud: 74880 });
+    s.state = 'attached';
+    s.brokerInfo = { pid, state: 'streaming', baud: 74880, watcher_count: 1, lines_logged: linesLogged };
+    mgr.sessions.set(key, s);
+    return s;
+  }
+
+  try {
+    const sA = makeLive(keyA, 100, 10);
+    const sB = makeLive(keyB, 200, 5);
+    const sC = makeLive(keyC, 300, 2);
+
+    // Pin A in background with 2 unread lines
+    sA.touchClient(cid, { pinned: true, activeView: false, markRead: true });
+    sA._pushLine({ seq: ++sA.seq, fullTs: '', ts: '00:00:01.000', kind: 'device', text: 'a1' });
+    sA._pushLine({ seq: ++sA.seq, fullTs: '', ts: '00:00:01.100', kind: 'device', text: 'a2' });
+    assert.equal(mgr.getClientTargetStatus(keyA, cid).unreadCount, 2);
+
+    // B is currently activeView; switching B -> C must NOT wipe A's unread count
+    sB.touchClient(cid, { pinned: true, activeView: true, markRead: true });
+    mgr.detachClientEverywhere(cid, keyC, { keepPinned: true });
+    sC.touchClient(cid, { activeView: true, markRead: true });
+
+    assert.equal(
+      mgr.getClientTargetStatus(keyA, cid, { target_key: keyA, pid: 100, lines_logged: 999 }).unreadCount,
+      2,
+      'already-background pinned A must preserve exact session unread count (and ignore stale/higher broker lines_logged)'
+    );
+
+    // _findUnreadStartSeq must return null (not line 1) when no line has seq > prevSeenSeq
+    const lines = [
+      { seq: 1, kind: 'device', text: 'old 1' },
+      { seq: 2, kind: 'device', text: 'old 2' },
+    ];
+    assert.equal(mgr._findUnreadStartSeq(lines, 1, 2), null);
+    // When ring buffer rolled past prevSeenSeq, return firstDeviceSeq
+    const rolledLines = [
+      { seq: 10, kind: 'device', text: 'new 10' },
+      { seq: 11, kind: 'device', text: 'new 11' },
+    ];
+    assert.equal(mgr._findUnreadStartSeq(rolledLines, 1, 2), 10);
+  } finally {
+    mgr.closeAll();
+  }
+});
+
+test('real-broker end-to-end: background pin ignores replayed history, counts exact new UART lines, and places unreadStartSeq accurately for pinned & unpinned boards', async () => {
+  const { root, appData } = createTempEnv();
+  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const py = findPython();
+
+  const socketsA = new Set();
+  const socketsB = new Set();
+  const makeEmitterSrv = (sockSet) =>
+    net.createServer((sock) => {
+      sockSet.add(sock);
+      sock.on('data', (chunk) => {
+        // Minimal RFC2217 Telnet option handshake: reply WILL/DO to DO/WILL
+        const replies = [];
+        for (let i = 0; i + 2 < chunk.length; i++) {
+          if (chunk[i] === 0xff && (chunk[i + 1] === 0xfd || chunk[i + 1] === 0xfb)) {
+            replies.push(0xff, chunk[i + 1] === 0xfd ? 0xfb : 0xfd, chunk[i + 2]);
+            i += 2;
+          }
+        }
+        if (replies.length > 0 && !sock.destroyed) {
+          sock.write(Buffer.from(replies));
+        }
+      });
+      sock.on('close', () => sockSet.delete(sock));
+      sock.on('error', () => {});
+    });
+  const srvA = makeEmitterSrv(socketsA);
+  const srvB = makeEmitterSrv(socketsB);
+  await new Promise((r) => srvA.listen(0, '127.0.0.1', r));
+  await new Promise((r) => srvB.listen(0, '127.0.0.1', r));
+
+  const portUrlA = `socket://127.0.0.1:${srvA.address().port}`;
+  const portUrlB = `socket://127.0.0.1:${srvB.address().port}`;
+  const keyA = canonicalTargetKey(portUrlA);
+  const keyB = canonicalTargetKey(portUrlB);
+  const clientId = 'ui_e2e_marker';
+  let handle = null;
+
+  const emitLines = async (sockSet, lines) => {
+    for (const ln of lines) {
+      for (const s of sockSet) {
+        if (!s.destroyed) s.write(`${ln}\r\n`);
+      }
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  };
+
+  const waitForBrokerLines = async (key, expected, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const b = await findActiveBroker(key);
+      if (b && Number(b.lines_logged ?? 0) >= expected) return b;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(`Timed out waiting for ${key} to reach ${expected} lines_logged`);
+  };
+
+  try {
+    process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
+    delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+
+    execFileSync(py, [SERIAL_MONITOR_PY, 'ensure', '--port', portUrlA, '--idle-timeout', '30'], {
+      env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData },
+      windowsHide: true,
+      timeout: 15_000,
+    });
+    execFileSync(py, [SERIAL_MONITOR_PY, 'ensure', '--port', portUrlB, '--idle-timeout', '30'], {
+      env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData },
+      windowsHide: true,
+      timeout: 15_000,
+    });
+
+    // Wait for broker A to connect to srvA and emit 5 initial historical lines
+    const waitConn = async (sockSet) => {
+      const deadline = Date.now() + 4000;
+      while (sockSet.size === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.ok(sockSet.size > 0, 'broker should connect to mock UART server');
+    };
+    await waitConn(socketsA);
+    await waitConn(socketsB);
+    await emitLines(socketsA, ['hist-1', 'hist-2', 'hist-3', 'hist-4', 'hist-5']);
+    await waitForBrokerLines(keyA, 5);
+
+    handle = await startSidecar({ webPort: 0, uiToken: 'e2e-tok' });
+    const baseUrl = `http://127.0.0.1:${handle.webPort}`;
+    const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': 'e2e-tok' };
+
+    // Initial discovery baselines existing 5 lines at 0 unread
+    const initRes = await fetch(`${baseUrl}/api/targets?clientId=${clientId}`, {
+      headers: { 'x-sidecar-token': 'e2e-tok' },
+    });
+    const initJson = await initRes.json();
+    assert.equal(initJson.targets.find((t) => t.targetKey === keyA).unreadCount, 0);
+
+    // Connect to B, then pin A in background (activeView: false) -> A must STILL be 0 unread (not 5!)
+    await fetch(`${baseUrl}/api/connect`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ targetKey: keyB, clientId, spawnIfMissing: false }),
+    });
+    const pinARes = await fetch(`${baseUrl}/api/pin`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ targetKey: keyA, clientId, pinned: true, activeView: false, spawnIfMissing: false }),
+    });
+    const pinAJson = await pinARes.json();
+    assert.equal(
+      pinAJson.targets.find((t) => t.targetKey === keyA).unreadCount,
+      0,
+      'pinning background A must not count replayed historical lines as unread'
+    );
+
+    // Emit 3 new real UART lines on pinned background A
+    await emitLines(socketsA, ['pinned-new-1', 'pinned-new-2', 'pinned-new-3']);
+    await waitForBrokerLines(keyA, 8);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const tgts1 = await (
+      await fetch(`${baseUrl}/api/targets?clientId=${clientId}`, { headers: { 'x-sidecar-token': 'e2e-tok' } })
+    ).json();
+    assert.equal(tgts1.targets.find((t) => t.targetKey === keyA).unreadCount, 3);
+
+    // Switch to A -> snapshot must report exact 3 unread starting at 'pinned-new-1'
+    const connA = await (
+      await fetch(`${baseUrl}/api/connect`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ targetKey: keyA, clientId, spawnIfMissing: false }),
+      })
+    ).json();
+    assert.equal(connA.snapshot.unreadCount, 3);
+    const startLinePinned = connA.snapshot.lines.find((l) => l.seq === connA.snapshot.unreadStartSeq);
+    assert.ok(startLinePinned, 'unreadStartSeq must match a line in snapshot');
+    assert.equal(startLinePinned.text, 'pinned-new-1');
+
+    // Unpin A while active, switch to B, emit 2 new lines on unpinned A
+    await fetch(`${baseUrl}/api/pin`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ targetKey: keyA, clientId, pinned: false, activeView: true }),
+    });
+    await fetch(`${baseUrl}/api/connect`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ targetKey: keyB, clientId, spawnIfMissing: false }),
+    });
+    await emitLines(socketsA, ['unpinned-new-1', 'unpinned-new-2']);
+    await waitForBrokerLines(keyA, 10);
+
+    const tgts2 = await (
+      await fetch(`${baseUrl}/api/targets?clientId=${clientId}`, { headers: { 'x-sidecar-token': 'e2e-tok' } })
+    ).json();
+    assert.equal(tgts2.targets.find((t) => t.targetKey === keyA).unreadCount, 2);
+
+    // Switch back to unpinned A -> snapshot must report exact 2 unread starting at 'unpinned-new-1'
+    const connA2 = await (
+      await fetch(`${baseUrl}/api/connect`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ targetKey: keyA, clientId, spawnIfMissing: false }),
+      })
+    ).json();
+    assert.equal(connA2.snapshot.unreadCount, 2);
+    const startLineUnpinned = connA2.snapshot.lines.find((l) => l.seq === connA2.snapshot.unreadStartSeq);
+    assert.ok(startLineUnpinned, 'unreadStartSeq must match a line in snapshot for unpinned board');
+    assert.equal(startLineUnpinned.text, 'unpinned-new-1');
+  } finally {
+    if (handle) await handle.close();
+    mainStreamManager.closeAll();
+    for (const url of [portUrlA, portUrlB]) {
+      try {
+        execFileSync(py, [SERIAL_MONITOR_PY, 'stop', '--port', url], {
+          env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData },
+          windowsHide: true,
+          timeout: 5_000,
+        });
+      } catch {
+        // already stopped
+      }
+    }
+    for (const s of [...socketsA, ...socketsB]) s.destroy();
+    await new Promise((r) => srvA.close(r));
+    await new Promise((r) => srvB.close(r));
+    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
+    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    rmSync(root, { recursive: true, force: true });
   }
 });

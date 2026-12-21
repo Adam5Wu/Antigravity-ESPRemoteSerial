@@ -216,7 +216,9 @@ button:disabled {
   flex-wrap: wrap;
   flex: 1 1 auto;
   min-width: 0;
-  gap: 5px;
+  row-gap: 8px;
+  column-gap: 6px;
+  overflow: visible;
 }
 
 .sort-pill {
@@ -302,16 +304,20 @@ button:disabled {
 }
 
 .target-chip {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   max-width: 100%;
-  padding: 3px 8px;
+  padding: 3px 8px 3px 5px;
   border: 1px solid var(--sm-border);
   border-radius: var(--r-md);
   background: var(--sm-field);
   color: var(--sm-fg-2);
   font-size: 11.5px;
+  overflow: visible;
+  cursor: pointer;
+  user-select: none;
   transition: border-color 0.12s, background 0.12s;
 }
 
@@ -327,12 +333,53 @@ button:disabled {
   font-weight: 500;
 }
 
+/* Zero-shift 15x15 status / pin button slot inside each tab */
+.chip-status {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  flex-shrink: 0;
+  color: var(--sm-fg-faint);
+  cursor: pointer;
+}
+
+.chip-status:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.chip-status.streaming { color: var(--sm-success); }
+.chip-status.leased,
+.chip-status.paused,
+.chip-status.reconnecting,
+.chip-status.starting { color: var(--sm-warning); }
+.chip-status.unresponsive { color: var(--sm-error); }
+.chip-status.idle { color: var(--sm-fg-faint); }
+
+.chip-dot,
+.chip-pin-svg,
+.chip-hover-ring {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  pointer-events: none;
+}
+
 .chip-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   flex-shrink: 0;
   background: var(--sm-fg-faint);
+  display: none;
 }
 
 .chip-dot.streaming {
@@ -348,12 +395,110 @@ button:disabled {
 .chip-dot.reconnecting,
 .chip-dot.starting {
   background: var(--sm-warning);
-  animation: pulse 1.1s infinite ease-in-out;
 }
 
 .chip-dot.unresponsive {
   background: var(--sm-error);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--sm-error) 24%, transparent);
+}
+
+.chip-pin-svg {
+  width: 14px;
+  height: 14px;
+  display: none;
+}
+
+.chip-hover-ring {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, currentColor 42%, transparent);
+  opacity: 0;
+  transition: opacity 130ms ease;
+}
+
+/* Visibility via display: none so @keyframes pulse never leaks hidden icons */
+.target-chip:not(.pinned) .chip-dot {
+  display: block;
+}
+.target-chip:not(.pinned) .chip-dot.reconnecting,
+.target-chip:not(.pinned) .chip-dot.starting {
+  animation: pulse 1.1s infinite ease-in-out;
+}
+.target-chip:not(.pinned) .chip-status:not(:disabled):hover .chip-dot {
+  display: none;
+}
+.target-chip:not(.pinned) .chip-status:not(:disabled):hover .chip-pin-svg {
+  display: block;
+  animation: none;
+}
+
+.target-chip.pinned .chip-pin-svg {
+  display: block;
+}
+.target-chip.pinned .chip-status.reconnecting .chip-pin-svg,
+.target-chip.pinned .chip-status.starting .chip-pin-svg {
+  animation: pulse 1.1s infinite ease-in-out;
+}
+/* Option 3: Symmetric Pin <-> Dot hover preview on pinned tabs */
+.target-chip.pinned .chip-status:not(:disabled):hover .chip-pin-svg {
+  display: none;
+}
+.target-chip.pinned .chip-status:not(:disabled):hover .chip-dot {
+  display: block;
+  animation: none;
+}
+.target-chip.pinned .chip-status:not(:disabled):hover .chip-hover-ring {
+  opacity: 1;
+}
+
+/* Option B unread pill — outlined with surface background fill for high contrast */
+.chip-unread-pill {
+  position: absolute;
+  top: -6px;
+  left: -5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 15px;
+  min-width: 15px;
+  padding: 0 3.5px;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  background: var(--sm-surface);
+  border: 1.5px solid var(--sm-primary);
+  color: var(--sm-primary);
+  box-shadow: 0 0 0 1px var(--sm-surface);
+  pointer-events: none;
+  z-index: 2;
+  transition: opacity 0.12s ease;
+}
+
+.chip-unread-pill.streaming {
+  border-color: var(--sm-success);
+  color: var(--sm-success);
+}
+
+.chip-unread-pill.leased,
+.chip-unread-pill.paused,
+.chip-unread-pill.reconnecting,
+.chip-unread-pill.starting {
+  border-color: var(--sm-warning);
+  color: var(--sm-warning);
+}
+
+.chip-unread-pill.unresponsive {
+  border-color: var(--sm-error);
+  color: var(--sm-error);
+}
+
+/* Dim badge slightly when hovering pin slot so pin/dot icon underneath is clear */
+.target-chip:has(.chip-status:hover) .chip-unread-pill {
+  opacity: 0.18;
 }
 
 @keyframes pulse {
@@ -749,6 +894,106 @@ button:disabled {
   border-color: color-mix(in srgb, var(--sm-error) 55%, var(--sm-border));
   background: color-mix(in srgb, var(--sm-error) 10%, transparent);
   color: var(--sm-error);
+}
+
+/* ---------- 2-Click 1.5s Receding Bar (matches Antigravity-CachedRAMBuild) ---------- */
+.confirm-btn {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 58px;
+}
+
+.confirm-label {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.confirm-label::before {
+  content: attr(data-idle-label);
+  font-weight: 500;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.confirm-label::after {
+  content: "Confirm";
+  font-weight: 600;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.confirm-progress {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--sm-error) 28%, transparent);
+  transform-origin: left center;
+  transform: scaleX(0);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.confirm-btn.armed {
+  border-color: color-mix(in srgb, var(--sm-error) 75%, transparent);
+  background: color-mix(in srgb, var(--sm-error) 12%, var(--sm-field));
+  color: var(--sm-error);
+  font-weight: 600;
+}
+
+.ctrl-btn.confirm-btn.armed:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--sm-error) 18%, var(--sm-field));
+}
+
+.confirm-btn.armed .confirm-progress {
+  opacity: 1;
+  animation: sm-recede 1500ms linear forwards;
+}
+
+@keyframes sm-recede {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+/* ---------- Unread Messages Dashed Divider ---------- */
+.unread-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 5px 0;
+  user-select: none;
+}
+
+.unread-divider-line {
+  flex: 1 1 auto;
+  height: 0;
+  border-top: 1px dashed color-mix(in srgb, var(--sm-primary) 58%, var(--sm-border));
+}
+
+.unread-divider-label {
+  font-family: var(--sm-font);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--sm-primary);
+  white-space: nowrap;
+  letter-spacing: 0.01em;
 }
 
 /* Inline Mark Bar */
