@@ -28,8 +28,26 @@
         </div>
       </div>
 
-      <!-- Target Chips Strip (Active Brokers + Saved Targets) -->
-      <div id="target-strip" class="target-strip hidden" role="tablist" aria-label="Serial targets"></div>
+      <!-- Target Chips Strip (Active Brokers + Saved Targets) & Sort Control -->
+      <div id="target-row" class="target-row hidden">
+        <div id="target-strip" class="target-strip hidden" role="tablist" aria-label="Serial targets"></div>
+        <div id="target-sort" class="sort-pill" role="group" aria-label="Sort serial targets">
+          <div class="sort-key-wrap">
+            <svg class="sort-key-icon" width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.5 4h11M2.5 8h7.5M2.5 12h4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+            <span id="sort-key-label">IP / Host</span>
+            <svg class="sort-key-caret" width="9" height="9" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <select id="sort-key-select" class="sort-key-select" aria-label="Sort targets by">
+              <option value="endpoint">IP / Hostname</option>
+              <option value="nickname">Nickname</option>
+            </select>
+          </div>
+          <button id="sort-dir-btn" type="button" class="sort-dir-btn" title="Sorted ascending (click for descending)" aria-label="Toggle sort direction">↑</button>
+        </div>
+      </div>
 
       <!-- Collapsible New / Edit Target Form -->
       <form id="target-drawer" class="target-drawer hidden" autocomplete="off">

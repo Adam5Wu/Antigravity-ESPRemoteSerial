@@ -3,6 +3,7 @@
  *
  * Serves the Auxiliary Side Pane Web UI and exposes local loopback endpoints for:
  *   - GET  /api/targets         (Merged list of active brokers + persisted target bookmarks)
+ *   - POST /api/targets/sort    (Update persisted target sort order { sortBy, sortDir })
  *   - POST /api/targets/save    (Create or update a saved target bookmark / nickname)
  *   - POST /api/targets/delete  (Remove a saved target bookmark)
  *   - POST /api/connect         (Ensure broker if needed and attach UI client stream)
@@ -34,6 +35,81 @@ const STATIC_ASSETS = {
 
 const BOOT_ASSET_VERSION = Date.now().toString(36);
 
+export const DEFAULT_SORT_BY = 'endpoint';
+export const DEFAULT_SORT_DIR = 'asc';
+const VALID_SORT_BY = new Set(['endpoint', 'nickname']);
+const VALID_SORT_DIR = new Set(['asc', 'desc']);
+const NATURAL_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+export function normalizeSortConfig(input = {}) {
+  const rawBy = typeof input?.sortBy === 'string' ? input.sortBy.trim().toLowerCase() : '';
+  const rawDir = typeof input?.sortDir === 'string' ? input.sortDir.trim().toLowerCase() : '';
+  return {
+    sortBy: VALID_SORT_BY.has(rawBy) ? rawBy : DEFAULT_SORT_BY,
+    sortDir: VALID_SORT_DIR.has(rawDir) ? rawDir : DEFAULT_SORT_DIR,
+  };
+}
+
+export function parseIpv4SortableInt(host) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(host || '').trim());
+  if (!m) return null;
+  const o1 = Number(m[1]);
+  const o2 = Number(m[2]);
+  const o3 = Number(m[3]);
+  const o4 = Number(m[4]);
+  if (o1 > 255 || o2 > 255 || o3 > 255 || o4 > 255) return null;
+  return (((o1 << 24) >>> 0) + (o2 << 16) + (o3 << 8) + o4) >>> 0;
+}
+
+function getEndpointSortParts(item) {
+  const host = String(item?.host || item?.displayEndpoint || '').trim();
+  const ip = parseIpv4SortableInt(host);
+  let group = 1; // hostname / non-IPv4 remote
+  if (ip !== null) {
+    group = 0; // IPv4
+  } else if (item?.isRemote === false) {
+    group = 2; // local serial port (e.g. COM4)
+  }
+  const port = typeof item?.port === 'number' && Number.isFinite(item.port) ? item.port : -1;
+  return { host, ip, group, port, targetKey: String(item?.targetKey || '') };
+}
+
+export function compareEndpoints(a, b) {
+  const pa = getEndpointSortParts(a);
+  const pb = getEndpointSortParts(b);
+  if (pa.group !== pb.group) return pa.group - pb.group;
+  if (pa.group === 0) {
+    if (pa.ip !== pb.ip) return pa.ip - pb.ip;
+  } else {
+    const hostCmp = NATURAL_COLLATOR.compare(pa.host, pb.host);
+    if (hostCmp !== 0) return hostCmp;
+  }
+  if (pa.port !== pb.port) return pa.port - pb.port;
+  return NATURAL_COLLATOR.compare(pa.targetKey, pb.targetKey);
+}
+
+export function sortTargets(items, sortConfig = {}) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const { sortBy, sortDir } = normalizeSortConfig(sortConfig);
+  const sign = sortDir === 'desc' ? -1 : 1;
+  return [...items].sort((a, b) => {
+    if (sortBy === 'nickname') {
+      const nickA = String(a?.nickname || '').trim();
+      const nickB = String(b?.nickname || '').trim();
+      if (nickA && nickB) {
+        const nickCmp = NATURAL_COLLATOR.compare(nickA, nickB) * sign;
+        if (nickCmp !== 0) return nickCmp;
+      } else if (nickA !== nickB) {
+        return nickA ? -1 : 1;
+      }
+      return compareEndpoints(a, b);
+    }
+    const epCmp = compareEndpoints(a, b) * sign;
+    if (epCmp !== 0) return epCmp;
+    return NATURAL_COLLATOR.compare(String(a?.targetKey || ''), String(b?.targetKey || ''));
+  });
+}
+
 function getAssetVersion(filename) {
   try {
     return Math.trunc(statSync(join(__dirname, filename)).mtimeMs).toString(36);
@@ -58,6 +134,8 @@ function loadPersistedStateFrom(stateFile) {
     version: 1,
     targets: {},
     lastSelectedTargetKey: null,
+    sortBy: DEFAULT_SORT_BY,
+    sortDir: DEFAULT_SORT_DIR,
   };
   try {
     if (!existsSync(stateFile)) return fallback;
@@ -86,11 +164,14 @@ function loadPersistedStateFrom(stateFile) {
         }
       }
     }
+    const sortCfg = normalizeSortConfig({ sortBy: raw?.sortBy, sortDir: raw?.sortDir });
     return {
       version: 1,
       targets,
       lastSelectedTargetKey:
         typeof raw?.lastSelectedTargetKey === 'string' ? canonicalTargetKey(raw.lastSelectedTargetKey) : null,
+      sortBy: sortCfg.sortBy,
+      sortDir: sortCfg.sortDir,
     };
   } catch (err) {
     console.error('[serial_monitor] Failed to load state.json, starting fresh:', err.message);
@@ -125,7 +206,7 @@ function savePersistedState() {
 
 export const streamManager = new BrokerStreamManager();
 
-export async function buildMergedTargets() {
+export async function buildMergedTargets(sortOverride = null) {
   const persisted = getPersistedState();
   const activeBrokers = await listActiveBrokers();
   streamManager.syncActiveBrokers(activeBrokers);
@@ -181,15 +262,7 @@ export async function buildMergedTargets() {
     });
   }
 
-  items.sort((a, b) => {
-    if (a.uiAttached !== b.uiAttached) return a.uiAttached ? -1 : 1;
-    if (a.active !== b.active) return a.active ? -1 : 1;
-    if (a.nickname && !b.nickname) return -1;
-    if (!a.nickname && b.nickname) return 1;
-    return a.displayEndpoint.localeCompare(b.displayEndpoint, undefined, { numeric: true });
-  });
-
-  return items;
+  return sortTargets(items, sortOverride || { sortBy: persisted.sortBy, sortDir: persisted.sortDir });
 }
 
 function jsonError(ResponseCtor, message, status = 400) {
@@ -276,9 +349,40 @@ export async function startSidecar(options = {}) {
         ok: true,
         targets,
         lastSelectedTargetKey: persisted.lastSelectedTargetKey,
+        sortBy: persisted.sortBy,
+        sortDir: persisted.sortDir,
       };
     },
     'GET'
+  );
+
+  app.api(
+    '/api/targets/sort',
+    async (data) => {
+      const persisted = getPersistedState();
+      if (data?.sortBy !== undefined) {
+        const rawBy = typeof data.sortBy === 'string' ? data.sortBy.trim().toLowerCase() : '';
+        if (!VALID_SORT_BY.has(rawBy)) {
+          return jsonError(Response, "Invalid sortBy; expected 'endpoint' or 'nickname'", 400);
+        }
+        persisted.sortBy = rawBy;
+      }
+      if (data?.sortDir !== undefined) {
+        const rawDir = typeof data.sortDir === 'string' ? data.sortDir.trim().toLowerCase() : '';
+        if (!VALID_SORT_DIR.has(rawDir)) {
+          return jsonError(Response, "Invalid sortDir; expected 'asc' or 'desc'", 400);
+        }
+        persisted.sortDir = rawDir;
+      }
+      savePersistedState();
+      return {
+        ok: true,
+        sortBy: persisted.sortBy,
+        sortDir: persisted.sortDir,
+        targets: await buildMergedTargets(),
+      };
+    },
+    'POST'
   );
 
   app.api(

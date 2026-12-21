@@ -94,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File .\Register-Plugin.ps1
 
 | UI Control | Behavior |
 | :--- | :--- |
-| **Target Chips** | Switch between active brokers and saved board bookmarks (`Green` = Streaming, `Amber` = Flashing / Paused, `Pulsing Amber` = Reconnecting, `Red` = Unresponsive, `Gray` = Saved / Idle). |
+| **Target Chips & Sort** | Switch between active brokers and saved board bookmarks (`Green` = Streaming, `Amber` = Flashing / Paused, `Pulsing Amber` = Reconnecting, `Red` = Unresponsive, `Gray` = Saved / Idle). Targets maintain a stable, persisted sort order selectable via the sort pill (`IP / Hostname` or `Nickname`, ascending `↑` / descending `↓`) instead of moving active boards to the front. |
 | **`+ Target` / Pencil (`✎`)** | Add or edit a `host:port @ baud` or `COMx` target bookmark and nickname (stored in `~/.gemini/antigravity/sidecar_data/serial-monitor/monitor/data/state.json`, which agents can also read to resolve board nicknames). |
 | **`Start` / `Attach` / `Detach`** | **Start** spawns a detached broker and attaches; **Attach** subscribes to an active broker; **Detach** drops the UI watch lease without stopping the broker. |
 | **`Reboot`** | Pulses serial `RTS` (`DTR=0`, `RTS=1` for `100ms` → `RTS=0`) directly over RFC2217/UART to boot cleanly into normal flash mode `(3,6)`. |

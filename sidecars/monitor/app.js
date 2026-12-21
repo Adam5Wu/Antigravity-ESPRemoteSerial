@@ -11,6 +11,11 @@
   const TARGETS_POLL_MS = 2500;
   const MAX_CLIENT_LINES = 5000;
   const PRESET_BAUDS = new Set(['9600', '57600', '74880', '115200', '230400', '460800', '921600']);
+  const NATURAL_COLLATOR =
+    typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
+      ? new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+      : { compare: (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' }) };
+  const SORT_LABELS = { endpoint: 'IP / Host', nickname: 'Nickname' };
 
   const $ = (id) => document.getElementById(id);
 
@@ -20,6 +25,10 @@
     targets: [],
     selectedKey: null,
     initialLoadDone: false,
+    sortBy: 'endpoint',
+    sortDir: 'asc',
+    sortEpoch: 0,
+    sortInFlight: 0,
 
     // Stream state for selectedKey
     attached: false,
@@ -580,6 +589,122 @@
   }
 
   // ---------- Target & Toolbar UI Rendering ----------
+  function normalizeSortBy(val) {
+    const s = String(val || '').trim().toLowerCase();
+    return s === 'nickname' ? 'nickname' : 'endpoint';
+  }
+
+  function normalizeSortDir(val) {
+    const s = String(val || '').trim().toLowerCase();
+    return s === 'desc' ? 'desc' : 'asc';
+  }
+
+  function parseIpv4SortableInt(host) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(host || '').trim());
+    if (!m) return null;
+    const o1 = Number(m[1]);
+    const o2 = Number(m[2]);
+    const o3 = Number(m[3]);
+    const o4 = Number(m[4]);
+    if (o1 > 255 || o2 > 255 || o3 > 255 || o4 > 255) return null;
+    return (((o1 << 24) >>> 0) + (o2 << 16) + (o3 << 8) + o4) >>> 0;
+  }
+
+  function getEndpointSortParts(item) {
+    const host = String(item?.host || item?.displayEndpoint || '').trim();
+    const ip = parseIpv4SortableInt(host);
+    let group = 1;
+    if (ip !== null) group = 0;
+    else if (item?.isRemote === false) group = 2;
+    const port = typeof item?.port === 'number' && Number.isFinite(item.port) ? item.port : -1;
+    return { host, ip, group, port, targetKey: String(item?.targetKey || '') };
+  }
+
+  function compareEndpoints(a, b) {
+    const pa = getEndpointSortParts(a);
+    const pb = getEndpointSortParts(b);
+    if (pa.group !== pb.group) return pa.group - pb.group;
+    if (pa.group === 0) {
+      if (pa.ip !== pb.ip) return pa.ip - pb.ip;
+    } else {
+      const hostCmp = NATURAL_COLLATOR.compare(pa.host, pb.host);
+      if (hostCmp !== 0) return hostCmp;
+    }
+    if (pa.port !== pb.port) return pa.port - pb.port;
+    return NATURAL_COLLATOR.compare(pa.targetKey, pb.targetKey);
+  }
+
+  function sortTargetsList(list, sortBy, sortDir) {
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const by = normalizeSortBy(sortBy);
+    const sign = normalizeSortDir(sortDir) === 'desc' ? -1 : 1;
+    return [...list].sort((a, b) => {
+      if (by === 'nickname') {
+        const nickA = String(a?.nickname || '').trim();
+        const nickB = String(b?.nickname || '').trim();
+        if (nickA && nickB) {
+          const nickCmp = NATURAL_COLLATOR.compare(nickA, nickB) * sign;
+          if (nickCmp !== 0) return nickCmp;
+        } else if (nickA !== nickB) {
+          return nickA ? -1 : 1;
+        }
+        return compareEndpoints(a, b);
+      }
+      const epCmp = compareEndpoints(a, b) * sign;
+      if (epCmp !== 0) return epCmp;
+      return NATURAL_COLLATOR.compare(String(a?.targetKey || ''), String(b?.targetKey || ''));
+    });
+  }
+
+  function setTargets(list) {
+    state.targets = sortTargetsList(Array.isArray(list) ? list : [], state.sortBy, state.sortDir);
+  }
+
+  function renderSortControls() {
+    const label = $('sort-key-label');
+    const sel = $('sort-key-select');
+    const dirBtn = $('sort-dir-btn');
+    if (label) label.textContent = SORT_LABELS[state.sortBy] || 'IP / Host';
+    if (sel) sel.value = state.sortBy;
+    if (dirBtn) {
+      const isDesc = state.sortDir === 'desc';
+      dirBtn.textContent = isDesc ? '↓' : '↑';
+      dirBtn.title = isDesc
+        ? 'Sorted descending (click for ascending)'
+        : 'Sorted ascending (click for descending)';
+      dirBtn.setAttribute('aria-label', isDesc ? 'Sort descending; click for ascending' : 'Sort ascending; click for descending');
+    }
+  }
+
+  async function applySortChange(nextSortBy, nextSortDir) {
+    state.sortBy = normalizeSortBy(nextSortBy);
+    state.sortDir = normalizeSortDir(nextSortDir);
+    const epoch = ++state.sortEpoch;
+    state.sortInFlight++;
+    setTargets(state.targets);
+    renderHeaderAndTargets();
+
+    try {
+      const res = await apiJson('/api/targets/sort', {
+        method: 'POST',
+        body: JSON.stringify({ sortBy: state.sortBy, sortDir: state.sortDir }),
+      });
+      if (epoch !== state.sortEpoch) return;
+      state.sortBy = normalizeSortBy(res.sortBy);
+      state.sortDir = normalizeSortDir(res.sortDir);
+      if (Array.isArray(res.targets)) {
+        setTargets(res.targets);
+      }
+      renderHeaderAndTargets();
+    } catch (err) {
+      if (epoch !== state.sortEpoch) return;
+      showToast(err.message || 'Failed to update sort order', true);
+      refreshTargets();
+    } finally {
+      state.sortInFlight = Math.max(0, state.sortInFlight - 1);
+    }
+  }
+
   function getSelectedTarget() {
     if (!state.selectedKey) return null;
     return state.targets.find((t) => t.targetKey === state.selectedKey) || null;
@@ -618,11 +743,14 @@
       badge.classList.remove('live');
     }
 
+    const row = $('target-row');
     const strip = $('target-strip');
     strip.textContent = '';
     if (state.targets.length === 0) {
+      if (row) row.classList.add('hidden');
       strip.classList.add('hidden');
     } else {
+      if (row) row.classList.remove('hidden');
       strip.classList.remove('hidden');
       for (const t of state.targets) {
         const chip = document.createElement('button');
@@ -663,6 +791,7 @@
     $('empty-state').classList.toggle('hidden', hasTargets);
     $('monitor-section').classList.toggle('hidden', !hasTargets);
 
+    renderSortControls();
     renderMonitorToolbar();
   }
 
@@ -909,7 +1038,7 @@
 
       state.connecting = false;
       if (Array.isArray(res.targets)) {
-        state.targets = res.targets;
+        setTargets(res.targets);
       }
       if (res.snapshot?.targetKey) {
         state.selectedKey = res.snapshot.targetKey;
@@ -946,7 +1075,7 @@
         body: JSON.stringify({ targetKey: key, clientId }),
       });
       if (Array.isArray(res.targets)) {
-        state.targets = res.targets;
+        setTargets(res.targets);
       }
       renderHeaderAndTargets();
     } catch (err) {
@@ -977,8 +1106,13 @@
   // ---------- Target Discovery Polling ----------
   async function refreshTargets() {
     try {
+      const reqSortEpoch = state.sortEpoch;
       const data = await apiJson('/api/targets', { method: 'GET' });
-      state.targets = Array.isArray(data.targets) ? data.targets : [];
+      if (reqSortEpoch === state.sortEpoch && state.sortInFlight === 0) {
+        if (data.sortBy !== undefined) state.sortBy = normalizeSortBy(data.sortBy);
+        if (data.sortDir !== undefined) state.sortDir = normalizeSortDir(data.sortDir);
+      }
+      setTargets(Array.isArray(data.targets) ? data.targets : []);
 
       if (!state.initialLoadDone) {
         state.initialLoadDone = true;
@@ -1122,6 +1256,7 @@
     if (!target || state.actionBusy) return;
 
     state.actionBusy = true;
+    renderSortControls();
     renderMonitorToolbar();
     try {
       const res = await apiJson('/api/action', {
@@ -1133,7 +1268,7 @@
         }),
       });
       if (Array.isArray(res.targets)) {
-        state.targets = res.targets;
+        setTargets(res.targets);
       }
       if (action === 'stop') {
         cancelActivePoll();
@@ -1170,6 +1305,20 @@
   $('refresh-btn').addEventListener('click', () => {
     refreshTargets();
   });
+
+  const sortKeySelect = $('sort-key-select');
+  if (sortKeySelect) {
+    sortKeySelect.addEventListener('change', () => {
+      applySortChange(sortKeySelect.value, state.sortDir);
+    });
+  }
+
+  const sortDirBtn = $('sort-dir-btn');
+  if (sortDirBtn) {
+    sortDirBtn.addEventListener('click', () => {
+      applySortChange(state.sortBy, state.sortDir === 'desc' ? 'asc' : 'desc');
+    });
+  }
 
   $('toggle-drawer-btn').addEventListener('click', () => {
     if (state.drawerOpen) closeDrawer();
@@ -1230,7 +1379,7 @@
         method: 'POST',
         body: JSON.stringify(spec),
       });
-      state.targets = res.targets || state.targets;
+      setTargets(res.targets || state.targets);
       state.selectedKey = res.targetKey || state.selectedKey;
       closeDrawer();
       renderHeaderAndTargets();
@@ -1249,7 +1398,7 @@
         method: 'POST',
         body: JSON.stringify({ targetKey: prevKey }),
       });
-      state.targets = res.targets || [];
+      setTargets(res.targets || []);
       if (state.selectedKey === prevKey && !state.targets.some((t) => t.targetKey === prevKey)) {
         state.selectedKey = state.targets[0]?.targetKey || null;
       }
