@@ -31,7 +31,7 @@ def _configure_platformio_scons() -> None:
     from SCons.Script import Import
 
     Import("env")  # noqa: F821
-    pio_env = eval("env")
+    pio_env = globals()["env"]
 
     orig_esptool = pio_env.subst("$ESPTOOL")
     if not orig_esptool or not os.path.isfile(orig_esptool):

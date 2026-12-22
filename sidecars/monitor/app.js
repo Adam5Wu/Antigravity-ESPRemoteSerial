@@ -12,10 +12,9 @@
   const MAX_CLIENT_LINES = 5000;
   const CONFIRM_GUARD_MS = 250;
   const CONFIRM_TIMEOUT_MS = 1500;
-  const PIN_SVG_HTML =
-    '<svg class="chip-pin-svg" viewBox="0 0 16 16" aria-hidden="true">' +
-    '<path fill="currentColor" d="M9.828.722a.5.5 0 0 1 .354.146l4.95 4.95a.5.5 0 0 1-.707.707l-.707-.707-3.182 3.182.707 2.829a.5.5 0 0 1-.838.474l-2.475-2.475-3.535 3.535a.5.5 0 0 1-.707-.707l3.535-3.535L4.16 6.544a.5.5 0 0 1 .474-.838l2.829.707 3.182-3.182-.707-.707a.5.5 0 0 1 .354-.854z"/>' +
-    '</svg>';
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const PIN_SVG_PATH_D =
+    'M9.828.722a.5.5 0 0 1 .354.146l4.95 4.95a.5.5 0 0 1-.707.707l-.707-.707-3.182 3.182.707 2.829a.5.5 0 0 1-.838.474l-2.475-2.475-3.535 3.535a.5.5 0 0 1-.707-.707l3.535-3.535L4.16 6.544a.5.5 0 0 1 .474-.838l2.829.707 3.182-3.182-.707-.707a.5.5 0 0 1 .354-.854z';
   const PRESET_BAUDS = new Set(['9600', '57600', '74880', '115200', '230400', '460800', '921600']);
   const NATURAL_COLLATOR =
     typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
@@ -24,6 +23,25 @@
   const SORT_LABELS = { endpoint: 'IP / Host', nickname: 'Nickname' };
 
   const $ = (id) => document.getElementById(id);
+  const h = (tag, cls, text, ...kids) => {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = String(text);
+    if (kids.length) el.append(...kids);
+    return el;
+  };
+
+  function createPinSvg() {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'chip-pin-svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('fill', 'currentColor');
+    path.setAttribute('d', PIN_SVG_PATH_D);
+    svg.appendChild(path);
+    return svg;
+  }
 
   const clientId = `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -48,12 +66,12 @@
     pollAbort: null,
 
     // Log buffer & viewport state
-    lines: [], // { seq, ts, fullTs, kind, text, plainText }
+    lines: [], // { seq, ts, fullTs, kind, text, plainText, _matched }
     clearedUpToSeq: 0,
     pendingRenderQueue: [],
     rafScheduled: false,
     following: true,
-    unreadCount: 0,
+    scrolledUnreadCount: 0,
 
     // View toggles & search/highlight/filter
     showTs: true,
@@ -61,13 +79,14 @@
     filterOnly: false,
     filterRaw: '',
     querySpec: null,
+    filterMatchCount: 0,
+    filterTotalPool: 0,
 
     // Drawer / toast / visibility
     drawerOpen: false,
     toastTimer: null,
     actionBusy: false,
     pinBusy: false,
-    armedConfirm: null,
     unreadDivider: null, // { seq: number | null, count: number } | null
     unreadDividerRendered: false,
     paneVisible: true,
@@ -310,51 +329,93 @@
     }
   }
 
-  function disarmConfirm() {
-    if (!state.armedConfirm) return;
-    clearTimeout(state.armedConfirm.timerId);
-    const { el, origLabel } = state.armedConfirm;
-    if (el) {
-      el.classList.remove('armed');
-      const lbl = $('btn-stop-label') || el.querySelector?.('.confirm-label');
-      if (lbl && origLabel) {
-        lbl.textContent = origLabel;
-      } else if (origLabel) {
-        el.textContent = origLabel;
-      }
+  const twoClickControls = [];
+
+  function createTwoClickControl({
+    btn,
+    labelEl,
+    idleLabel,
+    armedLabel,
+    idleAria,
+    armedAria,
+    onDisarm = null,
+  }) {
+    if (btn) {
+      btn.style?.setProperty?.('--two-click-ms', `${CONFIRM_TIMEOUT_MS}ms`);
     }
-    state.armedConfirm = null;
+    const targetLabelEl = labelEl || btn?.querySelector?.('.confirm-label') || btn;
+    const ctrl = {
+      armed: false,
+      armedAt: 0,
+      armedKey: '',
+      timerId: null,
+      clearTimer() {
+        if (this.timerId !== null) {
+          clearTimeout(this.timerId);
+          this.timerId = null;
+        }
+      },
+      disarm() {
+        this.clearTimer();
+        if (!this.armed) return;
+        this.armed = false;
+        this.armedAt = 0;
+        this.armedKey = '';
+        btn?.classList?.remove('armed');
+        if (btn && idleAria) btn.setAttribute('aria-label', idleAria);
+        if (targetLabelEl) targetLabelEl.textContent = idleLabel;
+        if (onDisarm) onDisarm();
+      },
+      arm(key = '') {
+        for (const other of twoClickControls) {
+          if (other !== this) other.disarm();
+        }
+        this.clearTimer();
+        this.armed = true;
+        this.armedAt = Date.now();
+        this.armedKey = String(key || '');
+        btn?.classList?.remove('armed');
+        void btn?.offsetWidth;
+        btn?.classList?.add('armed');
+        if (btn && armedAria) btn.setAttribute('aria-label', armedAria);
+        if (targetLabelEl) targetLabelEl.textContent = armedLabel;
+        this.timerId = setTimeout(() => {
+          this.timerId = null;
+          this.disarm();
+        }, CONFIRM_TIMEOUT_MS);
+      },
+      handleClick(key, onConfirmed) {
+        if (!btn || btn.disabled || state.actionBusy) return;
+        const normKey = String(key || '');
+        if (!this.armed || this.armedKey !== normKey) {
+          this.arm(normKey);
+          return;
+        }
+        if (Date.now() - this.armedAt < CONFIRM_GUARD_MS) {
+          return;
+        }
+        this.disarm();
+        onConfirmed();
+      },
+    };
+    twoClickControls.push(ctrl);
+    return ctrl;
   }
 
-  function handleTwoClickConfirm(btn, role, key, onConfirmed) {
-    if (!btn || btn.disabled || state.actionBusy) return;
-    const isSame = state.armedConfirm && state.armedConfirm.role === role && state.armedConfirm.key === key;
-    if (!isSame) {
-      disarmConfirm();
-      const lbl = $('btn-stop-label') || btn.querySelector?.('.confirm-label');
-      const origLabel = lbl ? lbl.textContent : btn.textContent || 'Stop';
-      if (lbl) {
-        if (lbl.dataset && !lbl.dataset.idleLabel) lbl.dataset.idleLabel = origLabel;
-        lbl.textContent = 'Confirm';
-      } else {
-        btn.textContent = 'Confirm';
-      }
-      btn.classList.remove('armed');
-      void btn.offsetWidth;
-      btn.classList.add('armed');
-      const timerId = setTimeout(() => {
-        disarmConfirm();
-      }, CONFIRM_TIMEOUT_MS);
-      state.armedConfirm = { el: btn, role, key, origLabel, armedAt: Date.now(), timerId };
-      return;
+  function disarmAllTwoClick() {
+    for (const ctrl of twoClickControls) {
+      ctrl.disarm();
     }
-
-    if (Date.now() - state.armedConfirm.armedAt < CONFIRM_GUARD_MS) {
-      return;
-    }
-    disarmConfirm();
-    onConfirmed();
   }
+
+  const stopBrokerCtrl = createTwoClickControl({
+    btn: $('btn-stop'),
+    labelEl: $('btn-stop-label'),
+    idleLabel: 'Stop',
+    armedLabel: 'Confirm',
+    idleAria: 'Stop background broker daemon and release remote port (click twice to confirm)',
+    armedAria: 'Confirm stopping background broker daemon',
+  });
 
   function computeUnreadDividerSeq(lines, unreadCount) {
     if (!Array.isArray(lines) || lines.length === 0 || unreadCount <= 0) return null;
@@ -374,21 +435,15 @@
   }
 
   function buildUnreadDividerElement(count) {
-    const row = document.createElement('div');
-    row.className = 'unread-divider';
+    const row = h(
+      'div',
+      'unread-divider',
+      null,
+      h('span', 'unread-divider-line'),
+      h('span', 'unread-divider-label', `${count} new message${count === 1 ? '' : 's'}`),
+      h('span', 'unread-divider-line')
+    );
     row.setAttribute('role', 'separator');
-
-    const left = document.createElement('span');
-    left.className = 'unread-divider-line';
-    const label = document.createElement('span');
-    label.className = 'unread-divider-label';
-    label.textContent = `${count} new message${count === 1 ? '' : 's'}`;
-    const right = document.createElement('span');
-    right.className = 'unread-divider-line';
-
-    row.appendChild(left);
-    row.appendChild(label);
-    row.appendChild(right);
     return row;
   }
 
@@ -484,8 +539,7 @@
 
   // ---------- DOM Log Rendering ----------
   function buildLineElement(entry, evalRes) {
-    const row = document.createElement('div');
-    row.className = `log-line kind-${entry.kind}`;
+    const row = h('div', `log-line kind-${entry.kind}`);
     row.dataset.seq = String(entry.seq);
 
     if (evalRes?.matched) {
@@ -505,8 +559,7 @@
     }
 
     if (entry.ts) {
-      const tsEl = document.createElement('span');
-      tsEl.className = 'log-ts';
+      const tsEl = h('span', 'log-ts');
       appendSegmentsWithHighlights(
         tsEl,
         [{ text: entry.ts, fgClass: '', bold: false, dim: false }],
@@ -516,8 +569,7 @@
       row.appendChild(tsEl);
     }
 
-    const txtEl = document.createElement('span');
-    txtEl.className = 'log-text';
+    const txtEl = h('span', 'log-text');
     if (entry.kind === 'mark') {
       appendSegmentsWithHighlights(
         txtEl,
@@ -537,7 +589,7 @@
     return row;
   }
 
-  function updateFilterCounter() {
+  function renderFilterCounter() {
     const countEl = $('filter-count');
     const clearBtn = $('filter-clear');
     const hasQuery = Boolean(state.querySpec);
@@ -546,16 +598,7 @@
       countEl.classList.add('hidden');
       return;
     }
-    let totalPool = 0;
-    let matched = 0;
-    for (const entry of state.lines) {
-      if (entry.seq <= state.clearedUpToSeq) continue;
-      totalPool++;
-      if (evaluateEntryMatch(entry).matched) {
-        matched++;
-      }
-    }
-    countEl.textContent = `${matched}/${totalPool}`;
+    countEl.textContent = `${state.filterMatchCount}/${state.filterTotalPool}`;
     countEl.classList.remove('hidden');
   }
 
@@ -563,9 +606,9 @@
     const pill = $('follow-pill');
     if (state.following) {
       pill.classList.add('hidden');
-      state.unreadCount = 0;
+      state.scrolledUnreadCount = 0;
     } else {
-      pill.textContent = state.unreadCount > 0 ? `↓ Follow (${state.unreadCount} new)` : '↓ Jump to bottom';
+      pill.textContent = state.scrolledUnreadCount > 0 ? `↓ Follow (${state.scrolledUnreadCount} new)` : '↓ Jump to bottom';
       pill.classList.remove('hidden');
     }
   }
@@ -574,52 +617,64 @@
     const vp = $('log-viewport');
     vp.scrollTop = vp.scrollHeight;
     state.following = true;
-    state.unreadCount = 0;
+    state.scrolledUnreadCount = 0;
     updateFollowPill();
+  }
+
+  function appendMatchedEntry(frag, entry, evalRes) {
+    if (state.filterOnly && state.querySpec && !evalRes.matched) return false;
+    const divSeq = state.unreadDivider?.seq;
+    const divCount = state.unreadDivider?.count || 0;
+    if (!state.unreadDividerRendered && divCount > 0 && divSeq !== null && entry.seq >= divSeq) {
+      frag.appendChild(buildUnreadDividerElement(divCount));
+      state.unreadDividerRendered = true;
+    }
+    frag.appendChild(buildLineElement(entry, evalRes));
+    return true;
   }
 
   function renderFullViewport() {
     state.pendingRenderQueue = [];
     state.unreadDividerRendered = false;
+    state.filterMatchCount = 0;
+    state.filterTotalPool = 0;
     const vp = $('log-viewport');
     vp.textContent = '';
 
     const frag = document.createDocumentFragment();
-    const divSeq = state.unreadDivider?.seq;
-    const divCount = state.unreadDivider?.count || 0;
     let count = 0;
     for (const entry of state.lines) {
       if (entry.seq <= state.clearedUpToSeq) continue;
       const evalRes = evaluateEntryMatch(entry);
-      if (state.filterOnly && state.querySpec && !evalRes.matched) continue;
-      if (!state.unreadDividerRendered && divCount > 0 && divSeq !== null && entry.seq >= divSeq) {
-        frag.appendChild(buildUnreadDividerElement(divCount));
-        state.unreadDividerRendered = true;
+      entry._matched = Boolean(evalRes.matched);
+      state.filterTotalPool++;
+      if (entry._matched) {
+        state.filterMatchCount++;
       }
-      frag.appendChild(buildLineElement(entry, evalRes));
-      count++;
+      if (appendMatchedEntry(frag, entry, evalRes)) {
+        count++;
+      }
     }
 
     if (count === 0) {
-      const hint = document.createElement('div');
-      hint.className = 'log-empty-hint';
+      let emptyText;
       if (state.filterOnly && state.querySpec) {
-        hint.textContent = 'No lines match the current filter.';
+        emptyText = 'No lines match the current filter.';
       } else if (state.connecting) {
-        hint.textContent = 'Connecting to serial broker…';
+        emptyText = 'Connecting to serial broker…';
       } else if (state.attached) {
-        hint.textContent = 'Attached — waiting for UART output…';
+        emptyText = 'Attached — waiting for UART output…';
       } else {
         const tgt = getSelectedTarget();
-        hint.textContent = tgt?.active
+        emptyText = tgt?.active
           ? 'Broker is running in background. Click Attach to stream live output.'
           : 'Broker is idle. Click Start to connect to this board.';
       }
-      frag.appendChild(hint);
+      frag.appendChild(h('div', 'log-empty-hint', emptyText));
     }
 
     vp.appendChild(frag);
-    updateFilterCounter();
+    renderFilterCounter();
     if (state.following) {
       scrollToBottom();
     } else {
@@ -638,19 +693,13 @@
     const emptyHint = vp.querySelector('.log-empty-hint');
 
     const frag = document.createDocumentFragment();
-    const divSeq = state.unreadDivider?.seq;
-    const divCount = state.unreadDivider?.count || 0;
     let appended = 0;
     for (const entry of batch) {
       if (entry.seq <= state.clearedUpToSeq) continue;
       const evalRes = evaluateEntryMatch(entry);
-      if (state.filterOnly && state.querySpec && !evalRes.matched) continue;
-      if (!state.unreadDividerRendered && divCount > 0 && divSeq !== null && entry.seq >= divSeq) {
-        frag.appendChild(buildUnreadDividerElement(divCount));
-        state.unreadDividerRendered = true;
+      if (appendMatchedEntry(frag, entry, evalRes)) {
+        appended++;
       }
-      frag.appendChild(buildLineElement(entry, evalRes));
-      appended++;
     }
 
     if (appended > 0) {
@@ -658,17 +707,22 @@
       vp.appendChild(frag);
 
       // Trim excess DOM nodes when exceeding MAX_CLIENT_LINES
+      let prevDomCount = vp.childElementCount;
       while (vp.childElementCount > MAX_CLIENT_LINES) {
-        vp.firstElementChild?.remove();
+        const first = vp.firstElementChild;
+        if (!first) break;
+        first.remove();
+        if (vp.childElementCount >= prevDomCount) break;
+        prevDomCount = vp.childElementCount;
       }
     }
 
-    updateFilterCounter();
+    renderFilterCounter();
 
     if (state.following) {
       vp.scrollTop = vp.scrollHeight;
     } else if (appended > 0) {
-      state.unreadCount += appended;
+      state.scrolledUnreadCount += appended;
       updateFollowPill();
     }
   }
@@ -683,13 +737,29 @@
       const entry = {
         ...raw,
         plainText: stripAnsi(raw.text),
+        _matched: false,
       };
+      if (entry.seq > state.clearedUpToSeq) {
+        entry._matched = Boolean(evaluateEntryMatch(entry).matched);
+        state.filterTotalPool++;
+        if (entry._matched) {
+          state.filterMatchCount++;
+        }
+      }
       state.lines.push(entry);
       state.pendingRenderQueue.push(entry);
     }
 
     if (state.lines.length > MAX_CLIENT_LINES) {
-      state.lines.splice(0, state.lines.length - MAX_CLIENT_LINES);
+      const evicted = state.lines.splice(0, state.lines.length - MAX_CLIENT_LINES);
+      for (const item of evicted) {
+        if (item.seq > state.clearedUpToSeq) {
+          state.filterTotalPool = Math.max(0, state.filterTotalPool - 1);
+          if (item._matched) {
+            state.filterMatchCount = Math.max(0, state.filterMatchCount - 1);
+          }
+        }
+      }
     }
 
     if (!state.rafScheduled && state.pendingRenderQueue.length > 0) {
@@ -802,9 +872,7 @@
       if (epoch !== state.sortEpoch) return;
       state.sortBy = normalizeSortBy(res.sortBy);
       state.sortDir = normalizeSortDir(res.sortDir);
-      if (Array.isArray(res.targets)) {
-        setTargets(res.targets);
-      }
+      setTargets(state.targets);
       renderHeaderAndTargets();
     } catch (err) {
       if (epoch !== state.sortEpoch) return;
@@ -826,14 +894,15 @@
       return {
         pid: state.liveBroker.pid,
         state: state.liveBroker.state || 'streaming',
+        unresponsive: Boolean(state.liveBroker.unresponsive || state.liveBroker.state === 'unresponsive'),
         baud: state.liveBroker.baud || target.configuredBaud,
-        watcherCount: Number(state.liveBroker.watcher_count ?? state.liveBroker.watcherCount ?? 0),
+        watcherCount: Number(state.liveBroker.watcherCount ?? 0),
         watchers: state.liveBroker.watchers || [],
-        leaseHolder: state.liveBroker.lease_holder || state.liveBroker.leaseHolder || null,
-        linesLogged: Number(state.liveBroker.lines_logged ?? state.liveBroker.linesLogged ?? 0),
-        bytesRx: Number(state.liveBroker.bytes_rx ?? state.liveBroker.bytesRx ?? 0),
-        logFile: state.liveBroker.log_file || state.liveBroker.logFile || null,
-        logStorage: state.liveBroker.log_storage || state.liveBroker.logStorage || null,
+        leaseHolder: state.liveBroker.leaseHolder || null,
+        linesLogged: Number(state.liveBroker.linesLogged ?? 0),
+        bytesRx: Number(state.liveBroker.bytesRx ?? 0),
+        logFile: state.liveBroker.logFile || null,
+        logStorage: state.liveBroker.logStorage || null,
       };
     }
     return target.broker || null;
@@ -868,8 +937,7 @@
         const isUnresponsive = Boolean(t.broker?.unresponsive || t.broker?.state === 'unresponsive');
         const unreadCount = !isSelected && t.active ? Math.max(0, Number(t.unreadCount || 0)) : 0;
 
-        const chip = document.createElement('div');
-        chip.className = `target-chip${isSelected ? ' selected' : ''}${isPinned ? ' pinned' : ''}`;
+        const chip = h('div', `target-chip${isSelected ? ' selected' : ''}${isPinned ? ' pinned' : ''}`);
         chip.setAttribute('role', 'tab');
         chip.setAttribute('tabindex', '0');
         chip.setAttribute('aria-selected', isSelected ? 'true' : 'false');
@@ -879,9 +947,17 @@
         const nick = (t.nickname || '').trim();
         const labelName = nick || t.displayEndpoint;
 
-        const statusBtn = document.createElement('button');
+        const hoverRing = h('span', 'chip-hover-ring');
+        hoverRing.setAttribute('aria-hidden', 'true');
+        const statusBtn = h(
+          'button',
+          `chip-status ${statusClass}`,
+          null,
+          h('span', `chip-dot ${statusClass}`),
+          hoverRing,
+          createPinSvg()
+        );
         statusBtn.type = 'button';
-        statusBtn.className = `chip-status ${statusClass}`;
         statusBtn.disabled = isUnresponsive && !isPinned;
         statusBtn.title = statusBtn.disabled
           ? 'Broker is unresponsive; click Stop to terminate'
@@ -889,31 +965,21 @@
             ? 'Click to unpin'
             : 'Pin to persist connection';
         statusBtn.setAttribute('aria-label', isPinned ? `Unpin ${labelName}` : `Pin ${labelName}`);
-        statusBtn.innerHTML = `<span class="chip-dot ${statusClass}"></span><span class="chip-hover-ring" aria-hidden="true"></span>${PIN_SVG_HTML}`;
         statusBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
           togglePinTarget(t);
         });
         chip.appendChild(statusBtn);
 
-        const titleSpan = document.createElement('span');
-        titleSpan.className = 'chip-title';
-        titleSpan.textContent = labelName;
-        chip.appendChild(titleSpan);
+        chip.appendChild(h('span', 'chip-title', labelName));
 
         const baud = t.activeBaud || t.configuredBaud;
         if (!nick) {
-          const subSpan = document.createElement('span');
-          subSpan.className = 'chip-sub';
-          subSpan.textContent = `${baud}`;
-          chip.appendChild(subSpan);
+          chip.appendChild(h('span', 'chip-sub', `${baud}`));
         }
 
         if (unreadCount > 0) {
-          const pill = document.createElement('span');
-          pill.className = `chip-unread-pill ${statusClass}`;
-          pill.textContent = formatUnreadBadge(unreadCount);
-          chip.appendChild(pill);
+          chip.appendChild(h('span', `chip-unread-pill ${statusClass}`, formatUnreadBadge(unreadCount)));
         }
 
         const pinTag = isPinned ? ' · pinned' : '';
@@ -1067,8 +1133,8 @@
     $('btn-mark').disabled = busyOrNotRunning || isUnresponsive;
     const stopBtn = $('btn-stop');
     stopBtn.disabled = busyOrNotRunning;
-    if (busyOrNotRunning && state.armedConfirm?.role === 'stop-broker') {
-      disarmConfirm();
+    if (busyOrNotRunning && stopBrokerCtrl.armed) {
+      stopBrokerCtrl.disarm();
     }
   }
 
@@ -1172,21 +1238,58 @@
     }
   }
 
+  function resetLogState() {
+    state.lines = [];
+    state.pendingRenderQueue = [];
+    state.clearedUpToSeq = 0;
+    state.sessionId = null;
+    state.sinceSeq = 0;
+    state.sinceStateSeq = 0;
+    state.following = true;
+    state.scrolledUnreadCount = 0;
+    state.unreadDivider = null;
+    state.unreadDividerRendered = false;
+    state.filterMatchCount = 0;
+    state.filterTotalPool = 0;
+  }
+
+  function applyAttachedSnapshot(res, { resetLogs = false, epoch = null } = {}) {
+    if (resetLogs) {
+      resetLogState();
+    }
+    if (Array.isArray(res?.targets)) {
+      setTargets(res.targets);
+    }
+    if (res?.snapshot?.targetKey) {
+      state.selectedKey = res.snapshot.targetKey;
+    }
+    const unreadCount = Math.max(0, Number(res?.snapshot?.unreadCount || 0));
+    if (unreadCount > 0) {
+      const startSeq =
+        res.snapshot?.unreadStartSeq ??
+        computeUnreadDividerSeq(res.snapshot?.lines || [], unreadCount);
+      state.unreadDivider = { seq: startSeq, count: unreadCount };
+      state.unreadDividerRendered = false;
+    } else {
+      state.unreadDivider = null;
+      state.unreadDividerRendered = false;
+    }
+    state.attached = true;
+    applyStreamSnapshot(res.snapshot);
+    if (state.unreadDivider && !state.unreadDividerRendered && state.lines.length > 0) {
+      renderFullViewport();
+    } else if (state.lines.length === 0) {
+      renderFullViewport();
+    }
+    runStreamLoop(state.selectedKey, epoch ?? state.pollEpoch);
+  }
+
   async function connectToTarget(payload, { resetLogsIfNewTarget = false } = {}) {
     cancelActivePoll();
     const epoch = state.pollEpoch;
 
     if (resetLogsIfNewTarget) {
-      state.lines = [];
-      state.pendingRenderQueue = [];
-      state.clearedUpToSeq = 0;
-      state.sessionId = null;
-      state.sinceSeq = 0;
-      state.sinceStateSeq = 0;
-      state.following = true;
-      state.unreadCount = 0;
-      state.unreadDivider = null;
-      state.unreadDividerRendered = false;
+      resetLogState();
     }
 
     state.connecting = true;
@@ -1201,31 +1304,7 @@
       if (state.pollEpoch !== epoch) return;
 
       state.connecting = false;
-      if (Array.isArray(res.targets)) {
-        setTargets(res.targets);
-      }
-      if (res.snapshot?.targetKey) {
-        state.selectedKey = res.snapshot.targetKey;
-      }
-      const unreadCount = Math.max(0, Number(res.snapshot?.unreadCount || 0));
-      if (unreadCount > 0) {
-        const startSeq =
-          res.snapshot?.unreadStartSeq ??
-          computeUnreadDividerSeq(res.snapshot?.lines || [], unreadCount);
-        state.unreadDivider = { seq: startSeq, count: unreadCount };
-        state.unreadDividerRendered = false;
-      } else {
-        state.unreadDivider = null;
-        state.unreadDividerRendered = false;
-      }
-      state.attached = true;
-      applyStreamSnapshot(res.snapshot);
-      if (state.unreadDivider && !state.unreadDividerRendered && state.lines.length > 0) {
-        renderFullViewport();
-      } else if (state.lines.length === 0) {
-        renderFullViewport();
-      }
-      runStreamLoop(state.selectedKey, epoch);
+      applyAttachedSnapshot(res, { resetLogs: false, epoch });
     } catch (err) {
       state.connecting = false;
       state.attached = false;
@@ -1236,7 +1315,7 @@
   }
 
   async function detachCurrentTarget({ fromAutoHide = false } = {}) {
-    disarmConfirm();
+    disarmAllTwoClick();
     const key = state.selectedKey;
     const wasAttached = state.attached;
     cancelActivePoll();
@@ -1274,7 +1353,7 @@
     if (!target || state.pinBusy) return;
     const nextPinned = forcePinned !== null ? Boolean(forcePinned) : !Boolean(target.pinned);
     const isSelected = target.targetKey === state.selectedKey;
-    if (nextPinned && target.broker?.unresponsive) {
+    if (nextPinned && (target.broker?.unresponsive || target.broker?.state === 'unresponsive')) {
       showToast('Broker is unresponsive; click Stop to terminate and clean up', true);
       return;
     }
@@ -1295,28 +1374,9 @@
       if (Array.isArray(res.targets)) {
         setTargets(res.targets);
       }
-      if (isSelected && nextPinned && res.snapshot && !state.attached) {
+      if (target.targetKey === state.selectedKey && nextPinned && res.snapshot && !state.attached) {
         cancelActivePoll();
-        const epoch = state.pollEpoch;
-        const unreadCount = Math.max(0, Number(res.snapshot?.unreadCount || 0));
-        if (unreadCount > 0) {
-          const startSeq =
-            res.snapshot?.unreadStartSeq ??
-            computeUnreadDividerSeq(res.snapshot?.lines || [], unreadCount);
-          state.unreadDivider = { seq: startSeq, count: unreadCount };
-          state.unreadDividerRendered = false;
-        } else {
-          state.unreadDivider = null;
-          state.unreadDividerRendered = false;
-        }
-        state.attached = true;
-        applyStreamSnapshot(res.snapshot);
-        if (state.unreadDivider && !state.unreadDividerRendered && state.lines.length > 0) {
-          renderFullViewport();
-        } else if (state.lines.length === 0) {
-          renderFullViewport();
-        }
-        runStreamLoop(state.selectedKey, epoch);
+        applyAttachedSnapshot(res, { resetLogs: false, epoch: state.pollEpoch });
       }
       if (!silent) {
         showToast(
@@ -1340,8 +1400,41 @@
   async function handleTargetChipClick(target) {
     const switching = state.selectedKey !== target.targetKey;
     if (switching) {
-      disarmConfirm();
+      disarmAllTwoClick();
     }
+    const isUnresponsive = Boolean(target?.broker?.unresponsive || target?.broker?.state === 'unresponsive');
+    if (isUnresponsive) {
+      const wasAttached = state.attached;
+      cancelActivePoll();
+      closeMarkBar();
+      state.selectedKey = target.targetKey;
+      state.pausedByHide = false;
+      state.attached = false;
+      state.connecting = false;
+      state.streamState = 'detached';
+      state.liveBroker = null;
+      resetLogState();
+      renderHeaderAndTargets();
+      renderFullViewport();
+      if (wasAttached) {
+        try {
+          const res = await apiJson('/api/detach', {
+            method: 'POST',
+            body: JSON.stringify({ clientId, keepPinned: true }),
+          });
+          if (Array.isArray(res.targets)) {
+            setTargets(res.targets);
+          }
+        } catch {
+          // Best-effort detach when selecting an unresponsive broker
+        }
+        renderHeaderAndTargets();
+        renderFullViewport();
+      }
+      showToast('Broker is unresponsive; click Stop to terminate and clean up', true);
+      return;
+    }
+
     state.selectedKey = target.targetKey;
     state.pausedByHide = false;
     if (switching) {
@@ -1530,7 +1623,6 @@
     if (!target || state.actionBusy) return;
 
     state.actionBusy = true;
-    renderSortControls();
     renderMonitorToolbar();
     try {
       const res = await apiJson('/api/action', {
@@ -1652,7 +1744,7 @@
       const spec = readDrawerSpec();
       const res = await apiJson('/api/targets/save', {
         method: 'POST',
-        body: JSON.stringify(spec),
+        body: JSON.stringify({ ...spec, clientId }),
       });
       setTargets(res.targets || state.targets);
       state.selectedKey = res.targetKey || state.selectedKey;
@@ -1671,7 +1763,7 @@
     try {
       const res = await apiJson('/api/targets/delete', {
         method: 'POST',
-        body: JSON.stringify({ targetKey: prevKey }),
+        body: JSON.stringify({ targetKey: prevKey, clientId }),
       });
       setTargets(res.targets || []);
       if (state.selectedKey === prevKey && !state.targets.some((t) => t.targetKey === prevKey)) {
@@ -1690,10 +1782,9 @@
     ev.preventDefault();
     try {
       const spec = readDrawerSpec();
-      const shouldSave = Boolean(spec.nickname || spec.prevTargetKey);
       closeDrawer();
       await connectToTarget(
-        { ...spec, save: shouldSave || true },
+        { ...spec, save: true },
         { resetLogsIfNewTarget: spec.prevTargetKey !== state.selectedKey }
       );
     } catch (err) {
@@ -1750,7 +1841,7 @@
   $('btn-stop').addEventListener('click', () => {
     const tgt = getSelectedTarget();
     if (!tgt) return;
-    handleTwoClickConfirm($('btn-stop'), 'stop-broker', tgt.targetKey, () => {
+    stopBrokerCtrl.handleClick(tgt.targetKey, () => {
       runAction('stop', {}, 'Serial broker stopped');
     });
   });
@@ -1792,7 +1883,7 @@
 
   $('btn-clear').addEventListener('click', () => {
     state.clearedUpToSeq = state.sinceSeq;
-    state.unreadCount = 0;
+    state.scrolledUnreadCount = 0;
     state.unreadDivider = null;
     state.unreadDividerRendered = false;
     renderFullViewport();
@@ -1804,7 +1895,7 @@
     const atBottom = distFromBottom <= 28;
     if (atBottom !== state.following) {
       state.following = atBottom;
-      if (atBottom) state.unreadCount = 0;
+      if (atBottom) state.scrolledUnreadCount = 0;
       updateFollowPill();
     }
   });
@@ -1861,6 +1952,19 @@
   document.addEventListener('visibilitychange', updatePaneVisibility);
   if (typeof ResizeObserver === 'function') {
     new ResizeObserver(updatePaneVisibility).observe(document.documentElement);
+  }
+
+  if (typeof window !== 'undefined' && typeof window.__testHooks === 'function') {
+    window.__testHooks({
+      createTwoClickControl,
+      disarmAllTwoClick,
+      state,
+      enqueueLines,
+      flushPendingLines,
+      renderFullViewport,
+      applyAttachedSnapshot,
+      compileQuery,
+    });
   }
 
   // Start initial discovery & periodic active-broker sync (only when visible)

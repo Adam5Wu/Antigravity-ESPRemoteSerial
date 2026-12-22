@@ -1,5 +1,7 @@
+import argparse
+from contextlib import redirect_stderr, redirect_stdout
 import http.server
-import importlib.util
+import io
 import json
 import os
 import shutil
@@ -21,6 +23,7 @@ if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
 import serial_monitor as sm  # noqa: E402
+from _serial_monitor import cli, daemon as daemon_mod, ipc, paths, ramdisk, win32_proc  # noqa: E402
 
 
 class MockTcpSerialServer:
@@ -123,8 +126,6 @@ class MockTcpSerialServer:
 
 
 class MockNotifyHandler(http.server.BaseHTTPRequestHandler):
-    events: list[dict] = []
-
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length) if length > 0 else b""
@@ -166,6 +167,10 @@ class SerialMonitorTestSuite(unittest.TestCase):
         os.environ.update(self.orig_env)
         shutil.rmtree(self.tmp_root, ignore_errors=True)
 
+    # ------------------------------------------------------------------
+    # Shared Fixture Helpers
+    # ------------------------------------------------------------------
+
     def _sub_env(self, **overrides: str) -> dict[str, str]:
         env = os.environ.copy()
         env["ANTIGRAVITY_APP_DATA_DIR"] = self.app_data
@@ -173,174 +178,57 @@ class SerialMonitorTestSuite(unittest.TestCase):
         env.update(overrides)
         return env
 
-    # ------------------------------------------------------------------
-    # 1 & 2. Redirected-TEMP Split-Brain + Cross-Plugin Isolation
-    # ------------------------------------------------------------------
+    def _crb_data_dir(self) -> str:
+        crb_dir = os.path.join(self.app_data, "sidecar_data", "cached-ram-build", "manager", "data")
+        os.makedirs(crb_dir, exist_ok=True)
+        return crb_dir
 
-    def test_cross_plugin_executable_data_dir_ignored_by_cli(self) -> None:
-        other_dir = os.path.join(self.tmp_root, "other_plugin_exec_data")
-        env = self._sub_env(ANTIGRAVITY_EXECUTABLE_DATA_DIR=other_dir)
-        code = (
-            "import sys; sys.path.insert(0, sys.argv[1]); import serial_monitor as sm; "
-            "print(sm.resolve_data_dir()); print(sm.resolve_runtime_dir())"
-        )
-        res = subprocess.run(
-            [sys.executable, "-c", code, TOOLS_DIR],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        lines = [ln.strip() for ln in res.stdout.strip().splitlines()]
-        expected_data = os.path.join(self.app_data, "sidecar_data", "serial-monitor", "monitor", "data")
-        self.assertEqual(os.path.normcase(lines[0]), os.path.normcase(expected_data))
-        self.assertEqual(os.path.normcase(lines[1]), os.path.normcase(os.path.join(expected_data, "runtime")))
-        self.assertFalse(os.path.exists(other_dir))
+    def _write_crb_config(self, cfg: dict, encoding: str = "utf-8") -> str:
+        cfg_path = os.path.join(self._crb_data_dir(), "config.json")
+        with open(cfg_path, "w", encoding=encoding) as fh:
+            json.dump(cfg, fh)
+        return cfg_path
 
-    def test_redirected_temp_split_brain_regression(self) -> None:
-        srv = MockTcpSerialServer()
-        temp_a = os.path.join(self.tmp_root, "tempA")
-        temp_b = os.path.join(self.tmp_root, "tempB")
-        os.makedirs(temp_a, exist_ok=True)
-        os.makedirs(temp_b, exist_ok=True)
-        try:
-            env_a = self._sub_env(TEMP=temp_a, TMP=temp_a)
-            ensure_res = subprocess.run(
-                [sys.executable, SERIAL_MONITOR_PATH, "ensure", "--port", srv.port_url, "--idle-timeout", "30"],
-                env=env_a,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            mon_a = json.loads(ensure_res.stdout)
-            self.assertEqual(mon_a["log_storage"], "disk")
-            self.assertTrue(mon_a.get("startFileTimeUtc", "").isdigit())
+    def _write_crb_runtime(self, port: int, token: str = "secret-tok-123") -> str:
+        rt_path = os.path.join(self._crb_data_dir(), "runtime.json")
+        with open(rt_path, "w", encoding="utf-8") as fh:
+            json.dump({"port": port, "token": token}, fh)
+        return rt_path
 
-            # User-facing log overrides (--log / --mirror-log) must be rejected on watch and ensure
-            for subcmd, extra_flag in (("watch", "--log"), ("watch", "--mirror-log"), ("ensure", "--log")):
-                bad = subprocess.run(
-                    [sys.executable, SERIAL_MONITOR_PATH, subcmd, "--port", srv.port_url, extra_flag, os.path.join(self.tmp_root, "x.log")],
-                    env=env_a,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertNotEqual(bad.returncode, 0, f"{subcmd} {extra_flag} should be rejected")
+    @staticmethod
+    def _make_failing_log_fh(msg: str = "RAMDisk dismounted") -> mock.Mock:
+        broken_fh = mock.Mock()
+        broken_fh.tell.side_effect = OSError(msg)
+        broken_fh.write.side_effect = OSError(msg)
+        broken_fh.flush.side_effect = OSError(msg)
+        return broken_fh
 
-            env_b = self._sub_env(TEMP=temp_b, TMP=temp_b)
-            status_res = subprocess.run(
-                [sys.executable, SERIAL_MONITOR_PATH, "status", "--port", srv.port_url],
-                env=env_b,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            status_list = json.loads(status_res.stdout)
-            self.assertEqual(len(status_list), 1)
-            self.assertEqual(status_list[0]["pid"], mon_a["pid"])
+    @staticmethod
+    def _read_socket_until(sock: socket.socket, marker: str, existing: str = "", timeout: float = 3.0) -> str:
+        buf = existing
+        end_t = time.monotonic() + timeout
+        while marker not in buf and time.monotonic() < end_t:
+            chunk = sock.recv(4096).decode("utf-8", errors="replace")
+            if not chunk:
+                break
+            buf += chunk
+        return buf
 
-            # Run UploadPortLease under TEMP=tempB and verify broker_active == True and shared upload_<hash>.lock
-            lease_code = (
-                "import json, sys; sys.path.insert(0, sys.argv[1]); import serial_monitor as sm; "
-                "lease = sm.UploadPortLease(sys.argv[2], reason='esptool-test').acquire(); "
-                "lock_path = sm.upload_lock_file_for_key(sm.canonical_target_key(sys.argv[2])); "
-                "out = {'broker_active': lease.broker_active, 'lock_path': lock_path}; "
-                "lease.release(reset=False); "
-                "print(json.dumps(out))"
-            )
-            lease_res = subprocess.run(
-                [sys.executable, "-c", lease_code, TOOLS_DIR, srv.port_url],
-                env=env_b,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            lease_info = json.loads(lease_res.stdout.strip())
-            self.assertTrue(lease_info["broker_active"])
-            expected_lock = sm.upload_lock_file_for_key(sm.canonical_target_key(srv.port_url))
-            self.assertEqual(os.path.normcase(lease_info["lock_path"]), os.path.normcase(expected_lock))
-        finally:
-            subprocess.run(
-                [sys.executable, SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url],
-                env=self._sub_env(),
-                capture_output=True,
-                text=True,
-            )
-            srv.close()
-
-    # ------------------------------------------------------------------
-    # 3. Win32 Liveness, Fail-Fast Collision Guard, Unresponsive `stop`
-    # ------------------------------------------------------------------
-
-    def test_win32_start_filetime_and_zero_toctou_mismatch(self) -> None:
-        my_ft = sm.get_process_start_filetime_utc(None)
-        self.assertIsNotNone(my_ft)
-        self.assertTrue(my_ft.isdigit())
-        self.assertGreater(int(my_ft), 100_000_000_000_000_000)
-        self.assertEqual(sm.get_process_start_filetime_utc(os.getpid()), my_ft)
-        self.assertTrue(sm.is_verified_process_alive(os.getpid(), my_ft))
-        self.assertFalse(sm.is_verified_process_alive(os.getpid(), "123456789012345678"))
-        # Must NOT terminate when startFileTimeUtc mismatches
-        self.assertFalse(sm.terminate_verified_process(os.getpid(), "123456789012345678", wait_sec=0.1))
-
-    def test_missing_start_filetime_does_not_match_or_kill_unrelated_pid(self) -> None:
-        victim = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=self._sub_env(),
-        )
-        self._procs.append(victim)
-        self.assertIsNone(victim.poll())
-
-        for empty_ft in (None, "", "   "):
-            self.assertFalse(sm.is_verified_process_alive(victim.pid, empty_ft))
-            self.assertFalse(sm.terminate_verified_process(victim.pid, empty_ft, wait_sec=0.1))
-        self.assertIsNone(victim.poll(), "Unrelated victim process must stay alive")
-
-        # Grab an unused port so ping fails cleanly
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tmp_sock:
-            tmp_sock.bind(("127.0.0.1", 0))
-            dead_port = tmp_sock.getsockname()[1]
-
-        port_url = "rfc2217://127.0.0.1:43219?ign_set_control"
-        key = sm.canonical_target_key(port_url)
-        state_path = sm.state_file_for_key(key)
-        ram_lock = os.path.join(self.tmp_root, "legacy_ram.lock")
-        os.makedirs(os.path.dirname(state_path), exist_ok=True)
-        with open(ram_lock, "w", encoding="utf-8") as fh:
-            fh.write("{}")
-
-        # stop_monitor_entry with missing startFileTimeUtc cleans up state without killing victim
-        mon_missing = {
-            "pid": victim.pid,
-            "target_key": key,
-            "port_url": port_url,
-            "ctrl_host": "127.0.0.1",
-            "ctrl_port": dead_port,
-            "ram_lock_file": ram_lock,
-        }
-        with open(state_path, "w", encoding="utf-8") as fh:
-            json.dump(mon_missing, fh)
-
-        self.assertTrue(sm.stop_monitor_entry({**mon_missing, "state_file": state_path, "unresponsive": True}))
-        self.assertFalse(os.path.exists(state_path))
-        self.assertFalse(os.path.exists(ram_lock))
-        self.assertIsNone(victim.poll(), "stop_monitor_entry must not terminate unrelated PID when startFileTimeUtc is missing")
-
-        # list_active_monitors with empty startFileTimeUtc cleans up stale entry instead of surfacing unresponsive
-        with open(state_path, "w", encoding="utf-8") as fh:
-            json.dump({**mon_missing, "startFileTimeUtc": ""}, fh)
-        self.assertEqual(sm.list_active_monitors(cleanup_stale=True), [])
-        self.assertFalse(os.path.exists(state_path))
-        self.assertIsNone(victim.poll())
+    def _wait_for_monitor(self, key: str, timeout: float = 5.0, predicate=None) -> dict | None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            found = [m for m in ipc.list_active_monitors(cleanup_stale=False) if m.get("target_key") == key]
+            if found and (predicate is None or predicate(found[0])):
+                return found[0]
+            time.sleep(0.05)
+        return None
 
     def _spawn_helper_with_socket(self, mode: str, state_path: str, target_key: str, ram_lock: str | None = None):
         helper_path = os.path.join(self.tmp_root, f"helper_{mode}_{time.time_ns()}.py")
         helper_code = r"""
 import json, os, socket, sys, time
 sys.path.insert(0, sys.argv[1])
-import serial_monitor as sm
+from _serial_monitor import win32_proc
 
 mode, state_path, target_key = sys.argv[2], sys.argv[3], sys.argv[4]
 ram_lock = sys.argv[5] if len(sys.argv) > 5 else ""
@@ -348,7 +236,7 @@ sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 sock.bind(("127.0.0.1", 0))
 sock.listen(8)
 host, port = sock.getsockname()
-ft = sm.get_process_start_filetime_utc(None)
+ft = win32_proc.get_process_start_filetime_utc(None)
 data = {
     "pid": os.getpid(),
     "startFileTimeUtc": ft,
@@ -391,11 +279,10 @@ while True:
         with open(helper_path, "w", encoding="utf-8") as fh:
             fh.write(helper_code)
         err_path = os.path.join(self.tmp_root, f"helper_{mode}.err")
-        args = [sys.executable, "-u", helper_path, TOOLS_DIR, mode, state_path, target_key]
+        args = [sys.executable, "-B", "-u", helper_path, TOOLS_DIR, mode, state_path, target_key]
         if ram_lock:
             args.append(ram_lock)
-        err_fh = open(err_path, "w", encoding="utf-8")
-        try:
+        with open(err_path, "w", encoding="utf-8") as err_fh:
             proc = subprocess.Popen(
                 args,
                 stdin=subprocess.DEVNULL,
@@ -403,8 +290,6 @@ while True:
                 stderr=err_fh,
                 env=self._sub_env(),
             )
-        finally:
-            err_fh.close()
         self._procs.append(proc)
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
@@ -445,26 +330,324 @@ while True:
             fh.write("class ClassicReset:\n    def __call__(self): pass\n")
         return entry_py
 
+    # ------------------------------------------------------------------
+    # 0. Phase 2 Architecture & Facade Contracts
+    # ------------------------------------------------------------------
+
+    def test_facade_exports_sys_path_and_pio_scons_hook(self) -> None:
+        self.assertTrue(hasattr(sm, "UploadPortLease"))
+        self.assertTrue(hasattr(sm, "main"))
+        self.assertIs(sm.UploadPortLease, ipc.UploadPortLease)
+        self.assertIs(sm.main, cli.main)
+        self.assertFalse(hasattr(sm, "notify_pause_if_running"))
+        self.assertFalse(hasattr(sm, "notify_resume"))
+        self.assertEqual(os.path.normcase(paths.FACADE_SCRIPT_PATH), os.path.normcase(os.path.abspath(SERIAL_MONITOR_PATH)))
+        self.assertTrue(os.path.isfile(paths.FACADE_SCRIPT_PATH))
+
+        # Check runtime_file_for_key helper
+        rf = paths.runtime_file_for_key("custom", "rfc2217://127.0.0.1:3030", ".txt")
+        self.assertTrue(os.path.basename(rf).startswith("custom_"))
+        self.assertTrue(rf.endswith(".txt"))
+
+        # Check pio_hub4com_rfc2217.py replaced eval("env") with globals()["env"]
+        with open(PIO_HELPER_PATH, "r", encoding="utf-8") as fh:
+            pio_src = fh.read()
+        self.assertNotIn('eval("env")', pio_src)
+        self.assertIn('Import("env")', pio_src)
+        self.assertIn('globals()["env"]', pio_src)
+
+    def test_probe_pid_json_and_zero_pyserial_import(self) -> None:
+        # Fresh interpreter running `_probe-pid` must NEVER import `pyserial` or `_serial_monitor.daemon`
+        probe_code = (
+            "import io, json, os, sys; "
+            "from contextlib import redirect_stdout; "
+            "sys.path.insert(0, sys.argv[1]); "
+            "from _serial_monitor import cli; "
+            "buf = io.StringIO(); "
+            "rc = None; "
+            "\nwith redirect_stdout(buf):\n"
+            "    rc = cli.main(['_probe-pid', str(os.getpid())])\n"
+            "print(json.dumps({"
+            "'rc': rc, "
+            "'out': json.loads(buf.getvalue()), "
+            "'has_serial': 'serial' in sys.modules, "
+            "'has_daemon': '_serial_monitor.daemon' in sys.modules"
+            "}))"
+        )
+        res = subprocess.run(
+            [sys.executable, "-B", "-c", probe_code, TOOLS_DIR],
+            env=self._sub_env(),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        payload = json.loads(res.stdout.strip())
+        self.assertEqual(payload["rc"], 0)
+        self.assertFalse(payload["has_serial"], "_probe-pid must never import pyserial")
+        self.assertFalse(payload["has_daemon"], "_probe-pid must never import daemon.py")
+        self.assertTrue(payload["out"]["ok"])
+        self.assertTrue(payload["out"]["startFileTimeUtc"].isdigit())
+
+        # Subprocess CLI invocation via facade script for valid and invalid PIDs
+        cli_ok = subprocess.run(
+            [sys.executable, "-B", SERIAL_MONITOR_PATH, "_probe-pid", str(os.getpid())],
+            env=self._sub_env(),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        parsed_ok = json.loads(cli_ok.stdout.strip())
+        self.assertEqual(parsed_ok, {"ok": True, "startFileTimeUtc": win32_proc.get_process_start_filetime_utc(os.getpid())})
+
+        for bad_pid in ("0", "-10", "notanint", "true", "1.5"):
+            cli_bad = subprocess.run(
+                [sys.executable, "-B", SERIAL_MONITOR_PATH, "_probe-pid", bad_pid],
+                env=self._sub_env(),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(cli_bad.stdout.strip()), {"ok": False, "startFileTimeUtc": None})
+
+    def test_ensure_broker_spawns_facade_script_path(self) -> None:
+        port_url = "rfc2217://127.0.0.1:44120?ign_set_control"
+        key = paths.canonical_target_key(port_url)
+        fake_mon = {"target_key": key, "ctrl_host": "127.0.0.1", "ctrl_port": 55555, "unresponsive": False}
+        spawned_cmds: list[list[str]] = []
+
+        def _fake_popen(cmd, **_kwargs):
+            spawned_cmds.append(list(cmd))
+            return mock.MagicMock()
+
+        with (
+            mock.patch.object(ipc, "list_active_monitors", side_effect=[[], [fake_mon]]),
+            mock.patch.object(ipc, "find_antigravity_host_process", return_value=(None, None)),
+            mock.patch.object(ipc, "resolve_default_log_target", return_value=(os.path.join(self.tmp_root, "x.log"), "disk", None)),
+            mock.patch.object(ipc.subprocess, "Popen", side_effect=_fake_popen),
+        ):
+            mon = ipc.ensure_broker(port_url, baud=74880, idle_timeout=30.0)
+
+        self.assertEqual(mon, fake_mon)
+        self.assertEqual(len(spawned_cmds), 1)
+        self.assertEqual(os.path.normcase(spawned_cmds[0][1]), os.path.normcase(paths.FACADE_SCRIPT_PATH))
+        self.assertNotEqual(os.path.normcase(spawned_cmds[0][1]), os.path.normcase(os.path.abspath(ipc.__file__)))
+        self.assertEqual(spawned_cmds[0][2], "_broker")
+
+    def test_deque_tailing_in_cmd_tail_and_subscribe(self) -> None:
+        log_path = os.path.join(self.tmp_root, "deque_tail.log")
+        with open(log_path, "w", encoding="utf-8") as fh:
+            for idx in range(100):
+                fh.write(f"line-{idx:03d}\n")
+
+        # 1. `cmd_tail` returns exact trailing N lines via collections.deque
+        fake_mon = {"log_file": log_path, "marks": {}, "last_mark_offset": 0}
+        buf = io.StringIO()
+        with (
+            mock.patch.object(cli, "resolve_running_monitor", return_value=fake_mon),
+            redirect_stdout(buf),
+        ):
+            rc = cli.cmd_tail(argparse.Namespace(port="rfc2217://127.0.0.1:44121?ign_set_control", lines=5, since_mark=None))
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().splitlines(), [f"line-{i:03d}" for i in range(95, 100)])
+
+        # 2. `SerialBrokerDaemon._handle_subscribe` replays exact trailing N lines via collections.deque
+        daemon = daemon_mod.SerialBrokerDaemon("rfc2217://127.0.0.1:44121?ign_set_control", 74880, log_path)
+        daemon._state = "streaming"
+        s_client, s_server = socket.socketpair()
+        s_client.settimeout(2.0)
+        t = threading.Thread(
+            target=daemon._handle_subscribe,
+            args=(s_server, {"cmd": "subscribe", "tail_lines": 3, "client_pid": 1, "label": "dq", "structured_events": True}),
+            daemon=True,
+        )
+        t.start()
+        try:
+            raw = self._read_socket_until(s_client, paths.BROKER_REPLAY_END_SENTINEL)
+            lines = raw.splitlines()
+            replay_lines = lines[1 : lines.index(paths.BROKER_REPLAY_END_SENTINEL)]
+            self.assertEqual(replay_lines, ["line-097", "line-098", "line-099"])
+        finally:
+            daemon._stop_evt.set()
+            s_client.close()
+            s_server.close()
+            t.join(timeout=2.0)
+
+    # ------------------------------------------------------------------
+    # 1 & 2. Redirected-TEMP Split-Brain + Cross-Plugin Isolation
+    # ------------------------------------------------------------------
+
+    def test_cross_plugin_executable_data_dir_ignored_by_cli(self) -> None:
+        other_dir = os.path.join(self.tmp_root, "other_plugin_exec_data")
+        env = self._sub_env(ANTIGRAVITY_EXECUTABLE_DATA_DIR=other_dir)
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); from _serial_monitor import paths; "
+            "print(paths.resolve_data_dir()); print(paths.resolve_runtime_dir())"
+        )
+        res = subprocess.run(
+            [sys.executable, "-B", "-c", code, TOOLS_DIR],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        lines = [ln.strip() for ln in res.stdout.strip().splitlines()]
+        expected_data = os.path.join(self.app_data, "sidecar_data", "serial-monitor", "monitor", "data")
+        self.assertEqual(os.path.normcase(lines[0]), os.path.normcase(expected_data))
+        self.assertEqual(os.path.normcase(lines[1]), os.path.normcase(os.path.join(expected_data, "runtime")))
+        self.assertFalse(os.path.exists(other_dir))
+
+    def test_redirected_temp_split_brain_regression(self) -> None:
+        srv = MockTcpSerialServer()
+        temp_a = os.path.join(self.tmp_root, "tempA")
+        temp_b = os.path.join(self.tmp_root, "tempB")
+        os.makedirs(temp_a, exist_ok=True)
+        os.makedirs(temp_b, exist_ok=True)
+        try:
+            env_a = self._sub_env(TEMP=temp_a, TMP=temp_a)
+            ensure_res = subprocess.run(
+                [sys.executable, "-B", SERIAL_MONITOR_PATH, "ensure", "--port", srv.port_url, "--idle-timeout", "30"],
+                env=env_a,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            mon_a = json.loads(ensure_res.stdout)
+            self.assertEqual(mon_a["log_storage"], "disk")
+            self.assertTrue(mon_a.get("startFileTimeUtc", "").isdigit())
+
+            for subcmd, extra_flag in (("watch", "--log"), ("watch", "--mirror-log"), ("ensure", "--log")):
+                bad = subprocess.run(
+                    [sys.executable, "-B", SERIAL_MONITOR_PATH, subcmd, "--port", srv.port_url, extra_flag, os.path.join(self.tmp_root, "x.log")],
+                    env=env_a,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(bad.returncode, 0, f"{subcmd} {extra_flag} should be rejected")
+
+            env_b = self._sub_env(TEMP=temp_b, TMP=temp_b)
+            status_res = subprocess.run(
+                [sys.executable, "-B", SERIAL_MONITOR_PATH, "status", "--port", srv.port_url],
+                env=env_b,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            status_list = json.loads(status_res.stdout)
+            self.assertEqual(len(status_list), 1)
+            self.assertEqual(status_list[0]["pid"], mon_a["pid"])
+
+            lease_code = (
+                "import json, sys; sys.path.insert(0, sys.argv[1]); "
+                "import serial_monitor as sm; from _serial_monitor import paths; "
+                "lease = sm.UploadPortLease(sys.argv[2], reason='esptool-test').acquire(); "
+                "lock_path = paths.upload_lock_file_for_key(paths.canonical_target_key(sys.argv[2])); "
+                "out = {'broker_active': lease.broker_active, 'lock_path': lock_path}; "
+                "lease.release(reset=False); "
+                "print(json.dumps(out))"
+            )
+            lease_res = subprocess.run(
+                [sys.executable, "-B", "-c", lease_code, TOOLS_DIR, srv.port_url],
+                env=env_b,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            lease_info = json.loads(lease_res.stdout.strip())
+            self.assertTrue(lease_info["broker_active"])
+            expected_lock = paths.upload_lock_file_for_key(paths.canonical_target_key(srv.port_url))
+            self.assertEqual(os.path.normcase(lease_info["lock_path"]), os.path.normcase(expected_lock))
+        finally:
+            subprocess.run(
+                [sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url],
+                env=self._sub_env(),
+                capture_output=True,
+                text=True,
+            )
+            srv.close()
+
+    # ------------------------------------------------------------------
+    # 3. Win32 Liveness, Fail-Fast Collision Guard, Unresponsive `stop`
+    # ------------------------------------------------------------------
+
+    def test_win32_start_filetime_and_zero_toctou_mismatch(self) -> None:
+        my_ft = win32_proc.get_process_start_filetime_utc(None)
+        self.assertIsNotNone(my_ft)
+        self.assertTrue(my_ft.isdigit())
+        self.assertGreater(int(my_ft), 100_000_000_000_000_000)
+        self.assertEqual(win32_proc.get_process_start_filetime_utc(os.getpid()), my_ft)
+        self.assertTrue(win32_proc.is_verified_process_alive(os.getpid(), my_ft))
+        self.assertFalse(win32_proc.is_verified_process_alive(os.getpid(), "123456789012345678"))
+        self.assertFalse(win32_proc.terminate_verified_process(os.getpid(), "123456789012345678", wait_sec=0.1))
+
+    def test_missing_start_filetime_does_not_match_or_kill_unrelated_pid(self) -> None:
+        victim = subprocess.Popen(
+            [sys.executable, "-B", "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=self._sub_env(),
+        )
+        self._procs.append(victim)
+        self.assertIsNone(victim.poll())
+
+        for empty_ft in (None, "", "   "):
+            self.assertFalse(win32_proc.is_verified_process_alive(victim.pid, empty_ft))
+            self.assertFalse(win32_proc.terminate_verified_process(victim.pid, empty_ft, wait_sec=0.1))
+        self.assertIsNone(victim.poll(), "Unrelated victim process must stay alive")
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tmp_sock:
+            tmp_sock.bind(("127.0.0.1", 0))
+            dead_port = tmp_sock.getsockname()[1]
+
+        port_url = "rfc2217://127.0.0.1:43219?ign_set_control"
+        key = paths.canonical_target_key(port_url)
+        state_path = paths.state_file_for_key(key)
+        ram_lock = os.path.join(self.tmp_root, "legacy_ram.lock")
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        with open(ram_lock, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+
+        mon_missing = {
+            "pid": victim.pid,
+            "target_key": key,
+            "port_url": port_url,
+            "ctrl_host": "127.0.0.1",
+            "ctrl_port": dead_port,
+            "ram_lock_file": ram_lock,
+        }
+        with open(state_path, "w", encoding="utf-8") as fh:
+            json.dump(mon_missing, fh)
+
+        self.assertTrue(ipc.stop_monitor_entry({**mon_missing, "state_file": state_path, "unresponsive": True}))
+        self.assertFalse(os.path.exists(state_path))
+        self.assertTrue(os.path.exists(ram_lock), "Out-of-pattern ram_lock_file must be preserved")
+        self.assertIsNone(victim.poll(), "stop_monitor_entry must not terminate unrelated PID when startFileTimeUtc is missing")
+
+        with open(state_path, "w", encoding="utf-8") as fh:
+            json.dump({**mon_missing, "startFileTimeUtc": ""}, fh)
+        self.assertEqual(ipc.list_active_monitors(cleanup_stale=True), [])
+        self.assertFalse(os.path.exists(state_path))
+        self.assertIsNone(victim.poll())
+
     def test_unresponsive_broker_preserved_failfast_esptool_and_verified_stop(self) -> None:
         port_url = "rfc2217://127.0.0.1:43210?ign_set_control"
-        key = sm.canonical_target_key(port_url)
-        state_path = sm.state_file_for_key(key)
+        key = paths.canonical_target_key(port_url)
+        state_path = paths.state_file_for_key(key)
         ram_lock = os.path.join(self.tmp_root, "fake_ram", "plugins", "serial-monitor", ".locks", "helper.json")
 
-        proc, info = self._spawn_helper_with_socket("stall", state_path, key, ram_lock=ram_lock)
-        monitors = sm.list_active_monitors(cleanup_stale=True)
+        proc, _info = self._spawn_helper_with_socket("stall", state_path, key, ram_lock=ram_lock)
+        monitors = ipc.list_active_monitors(cleanup_stale=True)
         self.assertEqual(len(monitors), 1)
         self.assertEqual(monitors[0]["state"], "unresponsive")
         self.assertTrue(monitors[0]["unresponsive"])
         self.assertTrue(os.path.isfile(state_path), "mon_<hash>.json must be preserved for live unresponsive broker")
 
-        # Fake esptool sentinel to prove esptool._main() is NEVER invoked
         sentinel = os.path.join(self.tmp_root, "esptool_called.txt")
         fake_esptool_py = self._make_fake_esptool("fake_esptool", sentinel)
 
         env = self._sub_env(ORIG_ESPTOOL_PATH=fake_esptool_py)
         res = subprocess.run(
-            [sys.executable, PIO_HELPER_PATH, "--chip", "esp8266", "--port", port_url, "flash_id"],
+            [sys.executable, "-B", PIO_HELPER_PATH, "--chip", "esp8266", "--port", port_url, "flash_id"],
             env=env,
             capture_output=True,
             text=True,
@@ -474,14 +657,12 @@ while True:
         self.assertIn("Failed to acquire exclusive upload lease", res.stderr)
         self.assertFalse(os.path.exists(sentinel), "esptool._main() must never run when lease fails")
 
-        # Verify upload_<hash>.lock was released on fail-fast exit
-        ulock = sm.FileLock(sm.upload_lock_file_for_key(key), timeout=0.2)
+        ulock = ipc.FileLock(paths.upload_lock_file_for_key(key), timeout=0.2)
         ulock.acquire()
         ulock.release()
 
-        # Now test `serial_monitor.py stop --port ...` terminates the wedged helper & cleans up state + ram lock
         stop_res = subprocess.run(
-            [sys.executable, SERIAL_MONITOR_PATH, "stop", "--port", port_url],
+            [sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", port_url],
             env=self._sub_env(),
             capture_output=True,
             text=True,
@@ -490,12 +671,12 @@ while True:
         self.assertIn("Stopped broker", stop_res.stdout)
         proc.wait(timeout=3)
         self.assertFalse(os.path.exists(state_path))
-        self.assertFalse(os.path.exists(ram_lock))
+        self.assertTrue(os.path.exists(ram_lock), "Out-of-pattern ram_lock_file ('helper.json') must be preserved")
 
     def test_rejected_lease_port_and_broken_bundled_import_fail_fast(self) -> None:
         port_url = "rfc2217://127.0.0.1:43211?ign_set_control"
-        key = sm.canonical_target_key(port_url)
-        state_path = sm.state_file_for_key(key)
+        key = paths.canonical_target_key(port_url)
+        state_path = paths.state_file_for_key(key)
         proc, _ = self._spawn_helper_with_socket("reject_lease", state_path, key)
 
         sentinel = os.path.join(self.tmp_root, "esptool_called_reject.txt")
@@ -503,7 +684,7 @@ while True:
 
         env = self._sub_env(ORIG_ESPTOOL_PATH=fake_esptool_py)
         res = subprocess.run(
-            [sys.executable, PIO_HELPER_PATH, "--chip", "esp8266", "--port", port_url, "flash_id"],
+            [sys.executable, "-B", PIO_HELPER_PATH, "--chip", "esp8266", "--port", port_url, "flash_id"],
             env=env,
             capture_output=True,
             text=True,
@@ -512,17 +693,16 @@ while True:
         self.assertEqual(res.returncode, 2, msg=res.stderr)
         self.assertIn("busy connecting", res.stderr)
         self.assertFalse(os.path.exists(sentinel))
-        subprocess.run([sys.executable, SERIAL_MONITOR_PATH, "stop", "--port", port_url], env=self._sub_env())
+        subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", port_url], env=self._sub_env())
         proc.wait(timeout=3)
 
-        # Broken bundled serial_monitor.py import must also exit 2
         broken_dir = os.path.join(self.tmp_root, "broken_tools")
         os.makedirs(broken_dir, exist_ok=True)
         shutil.copy2(PIO_HELPER_PATH, os.path.join(broken_dir, "pio_hub4com_rfc2217.py"))
         with open(os.path.join(broken_dir, "serial_monitor.py"), "w", encoding="utf-8") as fh:
             fh.write("raise RuntimeError('corrupted serial_monitor')\n")
         res2 = subprocess.run(
-            [sys.executable, os.path.join(broken_dir, "pio_hub4com_rfc2217.py"), "--port", port_url, "flash_id"],
+            [sys.executable, "-B", os.path.join(broken_dir, "pio_hub4com_rfc2217.py"), "--port", port_url, "flash_id"],
             env=env,
             capture_output=True,
             text=True,
@@ -537,8 +717,8 @@ while True:
 
     def test_mid_upload_passive_wait_and_auto_connect(self) -> None:
         srv = MockTcpSerialServer()
-        key = sm.canonical_target_key(srv.port_url)
-        lock = sm.FileLock(sm.upload_lock_file_for_key(key), timeout=5.0)
+        key = paths.canonical_target_key(srv.port_url)
+        lock = ipc.FileLock(paths.upload_lock_file_for_key(key), timeout=5.0)
         lock.acquire()
         log_path = os.path.join(self.tmp_root, "mid_upload.log")
         proc = None
@@ -546,6 +726,7 @@ while True:
             proc = subprocess.Popen(
                 [
                     sys.executable,
+                    "-B",
                     SERIAL_MONITOR_PATH,
                     "_broker",
                     "--port",
@@ -565,45 +746,30 @@ while True:
             )
             self._procs.append(proc)
 
-            # Wait for broker state file to appear
-            deadline = time.monotonic() + 5.0
-            mon = None
-            while time.monotonic() < deadline:
-                found = [m for m in sm.list_active_monitors(cleanup_stale=False) if m.get("target_key") == key]
-                if found:
-                    mon = found[0]
-                    break
-                time.sleep(0.05)
+            mon = self._wait_for_monitor(key)
             self.assertIsNotNone(mon, "Broker should publish state while waiting passively on upload lock")
             self.assertEqual(mon["state"], "leased")
             self.assertEqual(mon["lease_holder"]["pid"], 0)
             time.sleep(0.35)
             self.assertEqual(srv.connect_count, 0, "Broker must not touch serial port while upload lock is held")
 
-            # Release upload lock; broker should auto-connect within ~0.5s
             lock.release()
-            deadline = time.monotonic() + 3.0
-            connected_state = None
-            while time.monotonic() < deadline:
-                found = [m for m in sm.list_active_monitors(cleanup_stale=False) if m.get("target_key") == key]
-                if found and found[0]["state"] == "streaming":
-                    connected_state = found[0]["state"]
-                    break
-                time.sleep(0.05)
-            self.assertEqual(connected_state, "streaming")
+            connected = self._wait_for_monitor(key, timeout=3.0, predicate=lambda m: m.get("state") == "streaming")
+            self.assertIsNotNone(connected)
+            self.assertEqual(connected["state"], "streaming")
             self.assertGreaterEqual(srv.connect_count, 1)
         finally:
             lock.release()
-            subprocess.run([sys.executable, SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=self._sub_env())
+            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=self._sub_env())
             if proc is not None:
                 proc.wait(timeout=3)
             srv.close()
 
     def test_handle_lease_port_fails_when_connecting_timeout_expires(self) -> None:
         log_path = os.path.join(self.tmp_root, "connecting_busy.log")
-        daemon = sm.SerialBrokerDaemon("rfc2217://127.0.0.1:44444?ign_set_control", 74880, log_path)
+        daemon = daemon_mod.SerialBrokerDaemon("rfc2217://127.0.0.1:44444?ign_set_control", 74880, log_path)
         daemon._state = "reconnecting"
-        daemon._not_connecting_evt.clear()  # Simulate open_serial_passive() blocked
+        daemon._not_connecting_evt.clear()
 
         s1, s2 = socket.socketpair()
         try:
@@ -623,43 +789,30 @@ while True:
     # 5. RAMDisk Discovery Matrix, Lock Lifecycle, TOCTOU Rollback, Failover
     # ------------------------------------------------------------------
 
-    def _write_crb_config(self, cfg: dict) -> None:
-        crb_dir = os.path.join(self.app_data, "sidecar_data", "cached-ram-build", "manager", "data")
-        os.makedirs(crb_dir, exist_ok=True)
-        with open(os.path.join(crb_dir, "config.json"), "w", encoding="utf-8") as fh:
-            json.dump(cfg, fh)
-
     def test_resolve_ramdisk_plugin_root_matrix(self) -> None:
         fake_drive = os.path.join(self.tmp_root, "fake_r_drive")
         os.makedirs(fake_drive, exist_ok=True)
 
-        # Missing config.json
-        self.assertIsNone(sm.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
+        self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
 
-        # Dormant
         self._write_crb_config({"state": "dormant", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
-        self.assertIsNone(sm.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
+        self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
 
-        # pendingJob non-null
         self._write_crb_config({"state": "active", "pendingJob": {"action": "rebuild"}, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
-        self.assertIsNone(sm.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
+        self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
 
-        # driveLetter == C (case-insensitive)
         self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "c"}, "build": {"rootSubfolder": ""}})
-        self.assertIsNone(sm.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
+        self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
 
-        # Unmounted drive
         self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
-        self.assertIsNone(sm.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: os.path.join(self.tmp_root, "nonexistent")))
+        self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: os.path.join(self.tmp_root, "nonexistent")))
 
-        # Malformed rootSubfolder cases
         for bad_sub in ["bad space", "../escape", "sub<1>", "CON", "com1", "a:b", "bad."]:
             self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": bad_sub}})
-            self.assertIsNone(sm.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive), f"Should reject {bad_sub!r}")
+            self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive), f"Should reject {bad_sub!r}")
 
-        # Valid fresh RAMDisk with non-existent rootSubfolder yet
         self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": "fresh_sub/nested"}})
-        resolved = sm.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive)
+        resolved = ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive)
         expected = os.path.join(fake_drive, "fresh_sub", "nested", "plugins", "serial-monitor")
         self.assertEqual(resolved, expected)
         self.assertTrue(os.path.isdir(os.path.join(expected, "logs")))
@@ -672,10 +825,7 @@ while True:
         http_port = http_srv.server_address[1]
         threading.Thread(target=http_srv.serve_forever, daemon=True).start()
 
-        crb_dir = os.path.join(self.app_data, "sidecar_data", "cached-ram-build", "manager", "data")
-        os.makedirs(crb_dir, exist_ok=True)
-        with open(os.path.join(crb_dir, "runtime.json"), "w", encoding="utf-8") as fh:
-            json.dump({"port": http_port, "token": "secret-tok-123"}, fh)
+        self._write_crb_runtime(http_port)
         self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
 
         ram_drive = os.path.join(self.tmp_root, "ram_root")
@@ -691,61 +841,43 @@ while True:
         try:
             env = self._sub_env(HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9")
             broker_code = (
-                "import sys; sys.path.insert(0, sys.argv[1]); import serial_monitor as sm; "
-                "sys.exit(sm.SerialBrokerDaemon(sys.argv[2], 74880, sys.argv[3], idle_timeout=30.0, "
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "from _serial_monitor.daemon import SerialBrokerDaemon; "
+                "sys.exit(SerialBrokerDaemon(sys.argv[2], 74880, sys.argv[3], idle_timeout=30.0, "
                 "log_storage='ramdisk', ram_plugin_root=sys.argv[4], drive_root_fn=lambda _: sys.argv[5]).run())"
             )
             proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-c",
-                    broker_code,
-                    TOOLS_DIR,
-                    srv.port_url,
-                    ram_log,
-                    ram_plugin_root,
-                    ram_drive,
-                ],
+                [sys.executable, "-B", "-c", broker_code, TOOLS_DIR, srv.port_url, ram_log, ram_plugin_root, ram_drive],
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
             self._procs.append(proc)
 
-            key = sm.canonical_target_key(srv.port_url)
-            deadline = time.monotonic() + 5.0
-            mon = None
-            while time.monotonic() < deadline:
-                found = [m for m in sm.list_active_monitors(cleanup_stale=False) if m.get("target_key") == key]
-                if found:
-                    mon = found[0]
-                    break
-                time.sleep(0.05)
+            key = paths.canonical_target_key(srv.port_url)
+            mon = self._wait_for_monitor(key)
             self.assertIsNotNone(mon)
             self.assertEqual(mon["log_storage"], "ramdisk")
             self.assertEqual(os.path.normcase(mon["log_file"]), os.path.normcase(ram_log))
             self.assertFalse(os.path.exists(stale_lock), "Dead RAMDisk lock should be swept")
 
-            expected_ft = sm.get_process_start_filetime_utc(mon["pid"])
+            expected_ft = win32_proc.get_process_start_filetime_utc(mon["pid"])
             lock_files = os.listdir(locks_dir)
             self.assertEqual(lock_files, [f"{mon['pid']}-{expected_ft}.json"])
             with open(os.path.join(locks_dir, lock_files[0]), "r", encoding="utf-8") as fh:
                 lock_obj = json.load(fh)
             self.assertEqual(lock_obj["pid"], mon["pid"])
-            self.assertIsInstance(lock_obj["startFileTimeUtc"], str)
             self.assertEqual(lock_obj["startFileTimeUtc"], expected_ft)
             self.assertEqual(lock_obj["plugin"], "serial-monitor")
             self.assertEqual(lock_obj["kind"], "serial-broker")
             self.assertEqual(lock_obj["reason"], key)
 
-            # Verify subscribe ack includes log_file and log_storage
             with socket.create_connection((mon["ctrl_host"], int(mon["ctrl_port"])), timeout=3.0) as s:
                 s.sendall(b'{"cmd":"subscribe","tail_lines":0,"client_pid":1,"label":"test"}\n')
                 ack = json.loads(s.recv(4096).decode("utf-8").splitlines()[0])
                 self.assertEqual(ack["log_storage"], "ramdisk")
                 self.assertEqual(os.path.normcase(ack["log_file"]), os.path.normcase(ram_log))
 
-            # Wait briefly for async /ipc/notify on start
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and len(http_srv.recorded) < 1:
                 time.sleep(0.05)
@@ -753,8 +885,7 @@ while True:
             self.assertEqual(http_srv.recorded[0]["auth"], "Bearer secret-tok-123")
             self.assertEqual(http_srv.recorded[0]["body"], {"event": "plugin-lock-change", "plugin": "serial-monitor"})
 
-            # Clean stop -> lock removed after log handle closed + second /ipc/notify sent
-            subprocess.run([sys.executable, SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=env, check=True, capture_output=True)
+            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=env, check=True, capture_output=True)
             proc.wait(timeout=3)
             self.assertEqual(os.listdir(locks_dir), [])
             self.assertGreaterEqual(len(http_srv.recorded), 2)
@@ -768,7 +899,6 @@ while True:
 
     def test_post_lock_pending_job_race_rollback_to_disk(self) -> None:
         srv = MockTcpSerialServer()
-        # Simulate pendingJob appearing before _broker finishes opening RAMDisk handle
         self._write_crb_config(
             {"state": "active", "pendingJob": {"action": "rebuild"}, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}}
         )
@@ -780,6 +910,7 @@ while True:
             proc = subprocess.Popen(
                 [
                     sys.executable,
+                    "-B",
                     SERIAL_MONITOR_PATH,
                     "_broker",
                     "--port",
@@ -799,22 +930,14 @@ while True:
             )
             self._procs.append(proc)
 
-            key = sm.canonical_target_key(srv.port_url)
-            deadline = time.monotonic() + 5.0
-            mon = None
-            while time.monotonic() < deadline:
-                found = [m for m in sm.list_active_monitors(cleanup_stale=False) if m.get("target_key") == key]
-                if found:
-                    mon = found[0]
-                    break
-                time.sleep(0.05)
+            mon = self._wait_for_monitor(paths.canonical_target_key(srv.port_url))
             self.assertIsNotNone(mon)
             self.assertEqual(mon["log_storage"], "disk")
             self.assertFalse(os.path.exists(ram_log), "Must never open RAMDisk log handle on pendingJob rollback")
             self.assertEqual(os.listdir(os.path.join(ram_plugin_root, ".locks")), [])
             self.assertTrue(os.path.isfile(mon["log_file"]))
         finally:
-            subprocess.run([sys.executable, SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=self._sub_env(), capture_output=True)
+            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=self._sub_env(), capture_output=True)
             if proc is not None:
                 proc.wait(timeout=3)
             srv.close()
@@ -827,7 +950,7 @@ while True:
         ram_log = os.path.join(ram_plugin_root, "logs", "failover.log")
         os.makedirs(os.path.join(ram_plugin_root, "logs"), exist_ok=True)
 
-        daemon = sm.SerialBrokerDaemon(
+        daemon = daemon_mod.SerialBrokerDaemon(
             srv.port_url,
             74880,
             ram_log,
@@ -845,18 +968,12 @@ while True:
             self.assertTrue(os.path.isfile(daemon.state_file))
             self.assertEqual(daemon.log_storage, "ramdisk")
 
-            # Subscribe a watcher to observe failover notice live
             sub_sock = socket.create_connection((daemon.ctrl_host, daemon.ctrl_port), timeout=3.0)
             sub_sock.sendall(b'{"cmd":"subscribe","tail_lines":0,"client_pid":1,"label":"failover-watch"}\n')
-            ack_raw = sub_sock.recv(4096).decode("utf-8")
-            ack = json.loads(ack_raw.splitlines()[0])
+            ack = json.loads(sub_sock.recv(4096).decode("utf-8").splitlines()[0])
             self.assertEqual(ack["log_storage"], "ramdisk")
 
-            # Inject a failing handle on _log_fh to simulate RAMDisk loss during write
-            broken_fh = mock.Mock()
-            broken_fh.tell.side_effect = OSError("RAMDisk dismounted")
-            broken_fh.write.side_effect = OSError("RAMDisk dismounted")
-            broken_fh.flush.side_effect = OSError("RAMDisk dismounted")
+            broken_fh = self._make_failing_log_fh()
             old_fh = daemon._log_fh
             with daemon._log_lock:
                 daemon._log_fh = broken_fh
@@ -873,14 +990,12 @@ while True:
             self.assertEqual(state_disk["log_storage"], "disk")
             self.assertEqual(state_disk["log_file"], daemon.log_file)
 
-            ping_resp = sm.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "ping"}, timeout=2.0)
+            ping_resp = ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "ping"}, timeout=2.0)
             self.assertEqual(ping_resp["log_storage"], "disk")
             self.assertEqual(ping_resp["log_file"], daemon.log_file)
 
             sub_sock.settimeout(2.0)
-            streamed = ""
-            while "BOOT_LINE_AFTER_FAILOVER" not in streamed:
-                streamed += sub_sock.recv(4096).decode("utf-8")
+            streamed = self._read_socket_until(sub_sock, "BOOT_LINE_AFTER_FAILOVER", timeout=2.0)
             self.assertIn("RAMDisk log unavailable; failed over to disk log", streamed)
             self.assertLess(
                 streamed.index("RAMDisk log unavailable"),
@@ -888,11 +1003,10 @@ while True:
             )
             sub_sock.close()
 
-            # Test reboot --capture offset clamping when log rotates/shrinks mid-capture
             with daemon._log_lock:
                 daemon._log_fh.write("A" * 500 + "\n")
                 daemon._log_fh.flush()
-            daemon._ser = mock.Mock()  # Allow RTS pulse on mock serial
+            daemon._ser = mock.Mock()
 
             def _rotate_during_sleep(_sec):
                 with daemon._log_lock:
@@ -901,14 +1015,14 @@ while True:
                     daemon._log_fh.write("POST_ROTATE_BOOT_OK\n")
                     daemon._log_fh.flush()
 
-            with mock.patch.object(sm.time, "sleep", side_effect=_rotate_during_sleep):
+            with mock.patch.object(daemon_mod.time, "sleep", side_effect=_rotate_during_sleep):
                 rb = daemon._dispatch_short_cmd({"cmd": "reboot", "capture": 0.2})
             self.assertTrue(rb["ok"])
             self.assertEqual(rb["offset"], 0)
             self.assertIn("POST_ROTATE_BOOT_OK", rb["captured"])
         finally:
             try:
-                sm.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "stop"}, timeout=2.0)
+                ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "stop"}, timeout=2.0)
             except Exception:
                 pass
             t.join(timeout=3.0)
@@ -918,7 +1032,7 @@ while True:
         locks_dir = os.path.join(self.tmp_root, "locks_sweep")
         os.makedirs(locks_dir, exist_ok=True)
 
-        live_ft = sm.get_process_start_filetime_utc(None)
+        live_ft = win32_proc.get_process_start_filetime_utc(None)
         self.assertIsNotNone(live_ft)
 
         def _w(name: str, text: str, encoding: str = "utf-8") -> str:
@@ -927,30 +1041,21 @@ while True:
                 fh.write(text)
             return p
 
-        # (a) Corrupt/unreadable JSON with non-matching filename -> preserved
         p_helper_bad = _w("helper.json", "{not valid json")
         p_partial_bad = _w("partial.json", "")
-
-        # (b) Valid JSON with missing fields or invalid types and non-matching filename -> preserved
         p_missing_ft = _w("no_ft.json", json.dumps({"pid": 999999}))
         p_missing_pid = _w("no_pid.json", json.dumps({"startFileTimeUtc": "111111"}))
         p_bool_pid = _w("bool_pid.json", json.dumps({"pid": True, "startFileTimeUtc": "111111"}))
         p_int_ft = _w("int_ft.json", json.dumps({"pid": 999999, "startFileTimeUtc": 111111}))
         p_non_dict = _w("list.json", "[1, 2, 3]")
-
-        # (c) Live <pid>-<ft>.json with corrupt JSON (or UTF-8 BOM valid JSON) -> preserved via filename fallback / BOM
         p_live_corrupt = _w(f"{os.getpid()}-{live_ft}.json", "{corrupt")
         p_live_bom = _w("live_bom.json", json.dumps({"pid": os.getpid(), "startFileTimeUtc": live_ft}), encoding="utf-8-sig")
-
-        # (d) Dead 999999-111111.json (corrupt JSON) and 999998-222222.json (missing field) -> pruned via filename fallback
         p_dead_corrupt = _w("999999-111111.json", "{corrupt")
         p_dead_missing = _w("999998-222222.json", json.dumps({"pid": True}))
         p_dead_bom = _w("dead_bom.json", json.dumps({"pid": 999997, "startFileTimeUtc": "333333"}), encoding="utf-8-sig")
-
-        # (e) Non-.json temp file -> preserved
         p_tmp = _w("x.json.tmp.1", "temp")
 
-        sm.SerialBrokerDaemon._sweep_dead_ram_locks(locks_dir)
+        ramdisk.sweep_dead_ram_locks(locks_dir)
 
         for preserved in (
             p_helper_bad,
@@ -975,43 +1080,39 @@ while True:
         c_plugin_root = os.path.join(fake_drive, "plugins", "serial-monitor")
         os.makedirs(c_plugin_root, exist_ok=True)
 
-        # Missing config.json -> must return False even for C:\ paths (no C: bypass)
-        self.assertFalse(sm._verify_ramdisk_still_eligible(c_plugin_root))
-        self.assertFalse(sm._verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
+        self.assertFalse(ramdisk.verify_ramdisk_still_eligible(c_plugin_root))
+        self.assertFalse(ramdisk.verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
 
-        # Valid config.json with UTF-8 BOM and driveLetter "R"
-        crb_dir = os.path.join(self.app_data, "sidecar_data", "cached-ram-build", "manager", "data")
-        os.makedirs(crb_dir, exist_ok=True)
-        crb_cfg_path = os.path.join(crb_dir, "config.json")
-        with open(crb_cfg_path, "w", encoding="utf-8-sig") as fh:
-            json.dump({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}}, fh)
+        self._write_crb_config(
+            {"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}},
+            encoding="utf-8-sig",
+        )
+        self.assertFalse(ramdisk.verify_ramdisk_still_eligible(c_plugin_root))
 
-        # Default drive_root_fn resolves R:\ -> mismatch with C:\ path must return False
-        self.assertFalse(sm._verify_ramdisk_still_eligible(c_plugin_root))
-
-        # Matching drive_root_fn accepts UTF-8 BOM config.json
-        resolved = sm.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive)
+        resolved = ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive)
         self.assertEqual(resolved, c_plugin_root)
-        self.assertTrue(sm._verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
+        self.assertTrue(ramdisk.verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
 
-        # Non-active state or pendingJob != None rejects even with matching drive_root_fn
-        with open(crb_cfg_path, "w", encoding="utf-8-sig") as fh:
-            json.dump({"state": "dormant", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}}, fh)
-        self.assertFalse(sm._verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
+        self._write_crb_config(
+            {"state": "dormant", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}},
+            encoding="utf-8-sig",
+        )
+        self.assertFalse(ramdisk.verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
 
-        with open(crb_cfg_path, "w", encoding="utf-8-sig") as fh:
-            json.dump({"state": "active", "pendingJob": {"action": "rebuild"}, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}}, fh)
-        self.assertFalse(sm._verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
+        self._write_crb_config(
+            {"state": "active", "pendingJob": {"action": "rebuild"}, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}},
+            encoding="utf-8-sig",
+        )
+        self.assertFalse(ramdisk.verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
 
     def test_state_file_removal_checks_start_filetime_utc(self) -> None:
-        key = sm.canonical_target_key("rfc2217://127.0.0.1:43999?ign_set_control")
-        state_path = sm.state_file_for_key(key)
+        key = paths.canonical_target_key("rfc2217://127.0.0.1:43999?ign_set_control")
+        state_path = paths.state_file_for_key(key)
         os.makedirs(os.path.dirname(state_path), exist_ok=True)
 
-        # 1. stop_monitor_entry must NOT unlink state_file if PID matches but startFileTimeUtc differs
         with open(state_path, "w", encoding="utf-8") as fh:
             json.dump({"pid": 999999, "startFileTimeUtc": "222222222222222222", "target_key": key}, fh)
-        res = sm.stop_monitor_entry(
+        res = ipc.stop_monitor_entry(
             {
                 "pid": 999999,
                 "startFileTimeUtc": "111111111111111111",
@@ -1023,8 +1124,7 @@ while True:
         self.assertTrue(res)
         self.assertTrue(os.path.isfile(state_path), "stop_monitor_entry must preserve state_file on startFileTimeUtc mismatch")
 
-        # Matching pid AND startFileTimeUtc -> removed
-        res2 = sm.stop_monitor_entry(
+        res2 = ipc.stop_monitor_entry(
             {
                 "pid": 999999,
                 "startFileTimeUtc": "222222222222222222",
@@ -1036,15 +1136,13 @@ while True:
         self.assertTrue(res2)
         self.assertFalse(os.path.exists(state_path))
 
-        # 2. SerialBrokerDaemon._remove_state_file must NOT unlink if startFileTimeUtc differs
         log_path = os.path.join(self.tmp_root, "remove_state_test.log")
-        daemon = sm.SerialBrokerDaemon("rfc2217://127.0.0.1:43999?ign_set_control", 74880, log_path)
+        daemon = daemon_mod.SerialBrokerDaemon("rfc2217://127.0.0.1:43999?ign_set_control", 74880, log_path)
         with open(daemon.state_file, "w", encoding="utf-8") as fh:
             json.dump({"pid": os.getpid(), "startFileTimeUtc": "999999999999999999", "target_key": key}, fh)
         daemon._remove_state_file()
         self.assertTrue(os.path.isfile(daemon.state_file), "_remove_state_file must preserve state_file on startFileTimeUtc mismatch")
 
-        # Matching pid AND startFileTimeUtc -> removed
         with open(daemon.state_file, "w", encoding="utf-8") as fh:
             json.dump({"pid": os.getpid(), "startFileTimeUtc": daemon._start_ft, "target_key": key}, fh)
         daemon._remove_state_file()
@@ -1052,30 +1150,29 @@ while True:
 
     def test_cmd_reboot_fallback_respects_upload_lock(self) -> None:
         port_url = "rfc2217://127.0.0.1:59999?ign_set_control"
-        key = sm.canonical_target_key(port_url)
-        lock = sm.FileLock(sm.upload_lock_file_for_key(key), timeout=5.0)
+        key = paths.canonical_target_key(port_url)
+        lock = ipc.FileLock(paths.upload_lock_file_for_key(key), timeout=5.0)
         lock.acquire()
         opened_calls = []
         try:
             with (
-                mock.patch.object(sm, "resolve_running_monitor", side_effect=RuntimeError("no broker")),
-                mock.patch.object(sm, "DEFAULT_PAUSE_TIMEOUT", 0.2),
-                mock.patch.object(sm, "open_serial_passive", side_effect=lambda *a, **kw: opened_calls.append(a)),
+                mock.patch.object(cli, "resolve_running_monitor", side_effect=RuntimeError("no broker")),
+                mock.patch.object(cli, "DEFAULT_PAUSE_TIMEOUT", 0.2),
+                mock.patch.object(daemon_mod, "open_serial_passive", side_effect=lambda *a, **kw: opened_calls.append(a)),
             ):
                 with self.assertRaises(TimeoutError):
-                    sm.cmd_reboot(sm.argparse.Namespace(port=port_url, capture=0.0))
+                    cli.cmd_reboot(argparse.Namespace(port=port_url, capture=0.0))
             self.assertEqual(opened_calls, [], "cmd_reboot fallback must not open port while upload lock is held")
         finally:
             lock.release()
 
-        # Once upload lock is released, cmd_reboot acquires lock and opens serial port
         mock_ser = mock.MagicMock()
         mock_ser.read.return_value = b""
         with (
-            mock.patch.object(sm, "resolve_running_monitor", side_effect=RuntimeError("no broker")),
-            mock.patch.object(sm, "open_serial_passive", return_value=mock_ser) as m_open,
+            mock.patch.object(cli, "resolve_running_monitor", side_effect=RuntimeError("no broker")),
+            mock.patch.object(daemon_mod, "open_serial_passive", return_value=mock_ser) as m_open,
         ):
-            rc = sm.cmd_reboot(sm.argparse.Namespace(port=port_url, capture=0.0))
+            rc = cli.cmd_reboot(argparse.Namespace(port=port_url, capture=0.0))
         self.assertEqual(rc, 0)
         m_open.assert_called_once()
         mock_ser.close.assert_called_once()
@@ -1087,26 +1184,408 @@ while True:
             fh.write("line1\nline2\nline3\nline4\nline5\n")
         fake_mon = {"log_file": log_path, "marks": {}, "last_mark_offset": 0}
 
-        import io
-        from contextlib import redirect_stderr, redirect_stdout
-
-        with mock.patch.object(sm, "resolve_running_monitor", return_value=fake_mon):
+        with mock.patch.object(cli, "resolve_running_monitor", return_value=fake_mon):
             out_buf = io.StringIO()
             with redirect_stdout(out_buf):
-                rc0 = sm.cmd_tail(sm.argparse.Namespace(port=port_url, lines=0, since_mark=None))
+                rc0 = cli.cmd_tail(argparse.Namespace(port=port_url, lines=0, since_mark=None))
             self.assertEqual(rc0, 0)
             self.assertEqual(out_buf.getvalue(), "", "cmd_tail --lines 0 must output 0 lines")
 
             out_buf2 = io.StringIO()
             with redirect_stdout(out_buf2):
-                rc2 = sm.cmd_tail(sm.argparse.Namespace(port=port_url, lines=2, since_mark=None))
+                rc2 = cli.cmd_tail(argparse.Namespace(port=port_url, lines=2, since_mark=None))
             self.assertEqual(rc2, 0)
             self.assertEqual(out_buf2.getvalue(), "line4\nline5\n")
 
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                rc_neg = sm.cmd_tail(sm.argparse.Namespace(port=port_url, lines=-1, since_mark=None))
+                rc_neg = cli.cmd_tail(argparse.Namespace(port=port_url, lines=-1, since_mark=None))
             self.assertEqual(rc_neg, 1)
+
+    def test_remove_ram_lock_and_state_file_ownership_checks(self) -> None:
+        locks_dir = os.path.join(self.tmp_root, "ram", "plugins", "serial-monitor", ".locks")
+        os.makedirs(locks_dir, exist_ok=True)
+        out_of_pattern = os.path.join(locks_dir, "helper.json")
+        with open(out_of_pattern, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 1234, "startFileTimeUtc": "555555"}, fh)
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(out_of_pattern, 1234, "555555"))
+        self.assertTrue(os.path.isfile(out_of_pattern))
+
+        legacy_path = os.path.join(self.tmp_root, "1234-555555.json")
+        with open(legacy_path, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 1234, "startFileTimeUtc": "555555"}, fh)
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(legacy_path, 1234, "555555"))
+        self.assertTrue(os.path.isfile(legacy_path))
+
+        matching_lock = os.path.join(locks_dir, "1234-555555.json")
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
+
+        with open(matching_lock, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 9999, "startFileTimeUtc": "555555"}, fh)
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
+        self.assertTrue(os.path.isfile(matching_lock))
+
+        with open(matching_lock, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 1234, "startFileTimeUtc": "666666"}, fh)
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
+        self.assertTrue(os.path.isfile(matching_lock))
+
+        with open(matching_lock, "w", encoding="utf-8") as fh:
+            json.dump({"pid": True, "startFileTimeUtc": "555555"}, fh)
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1, "555555"))
+        self.assertTrue(os.path.isfile(matching_lock))
+
+        with open(matching_lock, "w", encoding="utf-8") as fh:
+            fh.write("{corrupt")
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "666666"))
+        self.assertTrue(os.path.isfile(matching_lock))
+        self.assertTrue(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
+        self.assertFalse(os.path.exists(matching_lock))
+
+        with open(matching_lock, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 1234, "startFileTimeUtc": "555555"}, fh)
+        self.assertTrue(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
+        self.assertFalse(os.path.exists(matching_lock))
+
+        key = paths.canonical_target_key("rfc2217://127.0.0.1:44100?ign_set_control")
+        sf = paths.state_file_for_key(key)
+        self.assertFalse(ipc.remove_state_file_if_owned(sf, 1234, "555555"))
+        with open(sf, "w", encoding="utf-8") as fh:
+            fh.write("{bad json")
+        self.assertFalse(ipc.remove_state_file_if_owned(sf, 1234, "555555"))
+        self.assertTrue(os.path.isfile(sf))
+
+        with open(sf, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 1234, "startFileTimeUtc": "555555", "ctrl_host": "127.0.0.1", "ctrl_port": 12345}, fh)
+        self.assertFalse(ipc.remove_state_file_if_owned(sf, 1234, "999999"))
+        self.assertTrue(os.path.isfile(sf))
+        self.assertFalse(ipc.remove_state_file_if_owned(sf, 4321, "555555"))
+        self.assertTrue(os.path.isfile(sf))
+        self.assertTrue(ipc.remove_state_file_if_owned(sf, 1234, "555555"))
+        self.assertFalse(os.path.exists(sf))
+
+        with open(sf, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 1234, "startFileTimeUtc": "555555"}, fh)
+        orig_open = open
+
+        def _perm_on_sf(path, *args, **kwargs):
+            if os.path.normcase(os.path.abspath(str(path))) == os.path.normcase(os.path.abspath(sf)):
+                raise PermissionError("sharing violation")
+            return orig_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=_perm_on_sf):
+            self.assertEqual(ipc.list_active_monitors(cleanup_stale=True), [])
+        self.assertTrue(os.path.isfile(sf), "Transient PermissionError must preserve mon_*.json")
+
+        with open(sf, "w", encoding="utf-8") as fh:
+            fh.write("{corrupt")
+        self.assertEqual(ipc.list_active_monitors(cleanup_stale=True), [])
+        self.assertFalse(os.path.exists(sf), "Corrupt JSON mon_*.json should be cleaned up")
+
+    def test_upload_port_lease_transient_permission_error_preserves_state(self) -> None:
+        port_url = "rfc2217://127.0.0.1:44101?ign_set_control"
+        key = paths.canonical_target_key(port_url)
+        sf = paths.state_file_for_key(key)
+        os.makedirs(os.path.dirname(sf), exist_ok=True)
+
+        lease_missing = sm.UploadPortLease(port_url, reason="test").acquire()
+        self.assertFalse(lease_missing.broker_active)
+        lease_missing.release()
+
+        with open(sf, "w", encoding="utf-8") as fh:
+            json.dump({"pid": os.getpid(), "startFileTimeUtc": win32_proc.get_process_start_filetime_utc(None), "ctrl_host": "127.0.0.1", "ctrl_port": 1}, fh)
+
+        orig_open = open
+        attempts = 0
+
+        def _fail_open(path, *args, **kwargs):
+            nonlocal attempts
+            if os.path.normcase(os.path.abspath(str(path))) == os.path.normcase(os.path.abspath(sf)):
+                attempts += 1
+                raise PermissionError("AV scan lock")
+            return orig_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=_fail_open):
+            with self.assertRaises(RuntimeError):
+                sm.UploadPortLease(port_url, reason="test").acquire()
+        self.assertEqual(attempts, 4)
+        self.assertTrue(os.path.isfile(sf), "mon_*.json must never be unlinked on transient PermissionError")
+
+        ulock = ipc.FileLock(paths.upload_lock_file_for_key(key), timeout=0.2)
+        ulock.acquire()
+        ulock.release()
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        host, ctrl_port = srv.getsockname()
+
+        def _serve_lease():
+            conn, _ = srv.accept()
+            conn.recv(4096)
+            conn.sendall(b'{"ok":true,"state":"leased"}\n')
+            try:
+                conn.recv(4096)
+                conn.sendall(b'{"ok":true}\n')
+            except OSError:
+                pass
+            conn.close()
+
+        t = threading.Thread(target=_serve_lease, daemon=True)
+        t.start()
+        try:
+            with open(sf, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "pid": os.getpid(),
+                        "startFileTimeUtc": win32_proc.get_process_start_filetime_utc(None),
+                        "ctrl_host": host,
+                        "ctrl_port": ctrl_port,
+                    },
+                    fh,
+                )
+            retry_calls = 0
+
+            def _flaky_open(path, *args, **kwargs):
+                nonlocal retry_calls
+                if os.path.normcase(os.path.abspath(str(path))) == os.path.normcase(os.path.abspath(sf)):
+                    retry_calls += 1
+                    if retry_calls <= 2:
+                        raise PermissionError("transient AV lock")
+                return orig_open(path, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=_flaky_open):
+                lease = sm.UploadPortLease(port_url, reason="test").acquire()
+            self.assertTrue(lease.broker_active)
+            self.assertEqual(retry_calls, 3)
+            lease.release(reset=False)
+            t.join(timeout=2.0)
+        finally:
+            srv.close()
+
+    def test_unresponsive_broker_fail_fast_ensure_watch_and_resolve(self) -> None:
+        port_url = "rfc2217://127.0.0.1:44102?ign_set_control"
+        key = paths.canonical_target_key(port_url)
+        state_path = paths.state_file_for_key(key)
+        proc, info = self._spawn_helper_with_socket("stall", state_path, key)
+        os.makedirs(os.path.dirname(info["log_file"]), exist_ok=True)
+        with open(info["log_file"], "w", encoding="utf-8") as fh:
+            fh.write("tail-line-1\ntail-line-2\n")
+
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                ipc.ensure_broker(port_url)
+            self.assertIn("unresponsive", str(ctx.exception).lower())
+
+            with self.assertRaises(RuntimeError) as ctx2:
+                ipc.resolve_running_monitor(port_url)
+            self.assertIn("unresponsive", str(ctx2.exception).lower())
+
+            allowed = ipc.resolve_running_monitor(port_url, allow_unresponsive=True)
+            self.assertTrue(allowed["unresponsive"])
+
+            t0 = time.monotonic()
+            watch_res = subprocess.run(
+                [sys.executable, "-B", SERIAL_MONITOR_PATH, "watch", "--port", port_url],
+                env=self._sub_env(),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertNotEqual(watch_res.returncode, 0)
+            self.assertIn("unresponsive", watch_res.stderr.lower())
+            self.assertLess(time.monotonic() - t0, 4.0)
+
+            ensure_res = subprocess.run(
+                [sys.executable, "-B", SERIAL_MONITOR_PATH, "ensure", "--port", port_url],
+                env=self._sub_env(),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertNotEqual(ensure_res.returncode, 0)
+            self.assertIn("unresponsive", ensure_res.stderr.lower())
+
+            with mock.patch.object(daemon_mod, "open_serial_passive") as m_open:
+                rc_rb = cli.cmd_reboot(argparse.Namespace(port=port_url, capture=0.0))
+            self.assertEqual(rc_rb, 1)
+            m_open.assert_not_called()
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_tail = cli.cmd_tail(argparse.Namespace(port=port_url, lines=1, since_mark=None))
+            self.assertEqual(rc_tail, 0)
+            self.assertEqual(buf.getvalue(), "tail-line-2\n")
+        finally:
+            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", port_url], env=self._sub_env(), capture_output=True)
+            proc.wait(timeout=3)
+
+    def test_tmp_cleanup_on_write_error(self) -> None:
+        port_url = "rfc2217://127.0.0.1:44103?ign_set_control"
+        disk_log = os.path.join(self.tmp_root, "tmp_cleanup.log")
+        daemon = daemon_mod.SerialBrokerDaemon(port_url, 74880, disk_log)
+
+        with mock.patch.object(daemon_mod.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                daemon._write_state_file()
+        runtime_dir = os.path.dirname(daemon.state_file)
+        leftover_state_tmps = [f for f in os.listdir(runtime_dir) if ".tmp." in f]
+        self.assertEqual(leftover_state_tmps, [])
+
+        ram_drive = os.path.join(self.tmp_root, "ram_tmp_err")
+        ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
+        ram_log = os.path.join(ram_plugin_root, "logs", "x.log")
+        os.makedirs(os.path.join(ram_plugin_root, ".locks"), exist_ok=True)
+        daemon_ram = daemon_mod.SerialBrokerDaemon(
+            port_url,
+            74880,
+            ram_log,
+            log_storage="ramdisk",
+            ram_plugin_root=ram_plugin_root,
+            drive_root_fn=lambda _: ram_drive,
+        )
+        with mock.patch.object(daemon_mod.os, "replace", side_effect=OSError("ramdisk IO error")):
+            daemon_ram._open_initial_log_and_lock()
+        self.assertEqual(daemon_ram.log_storage, "disk")
+        locks_left = os.listdir(os.path.join(ram_plugin_root, ".locks"))
+        self.assertEqual(locks_left, [])
+        if daemon_ram._log_fh is not None:
+            daemon_ram._log_fh.close()
+
+    def test_structured_events_opt_in_protocol_and_clean_logs(self) -> None:
+        srv = MockTcpSerialServer()
+        self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
+        ram_drive = os.path.join(self.tmp_root, "ram_struct")
+        ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
+        ram_log = os.path.join(ram_plugin_root, "logs", "struct.log")
+        os.makedirs(os.path.join(ram_plugin_root, "logs"), exist_ok=True)
+        with open(ram_log, "w", encoding="utf-8") as fh:
+            fh.write("[2026-01-01 00:00:00.000] hist-1\n[2026-01-01 00:00:00.001] hist-2\n")
+
+        daemon = daemon_mod.SerialBrokerDaemon(
+            srv.port_url,
+            74880,
+            ram_log,
+            idle_timeout=30.0,
+            log_storage="ramdisk",
+            ram_plugin_root=ram_plugin_root,
+            drive_root_fn=lambda _: ram_drive,
+        )
+        t = threading.Thread(target=daemon.run, daemon=True)
+        t.start()
+        sub_plain = None
+        sub_struct = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not os.path.isfile(daemon.state_file):
+                time.sleep(0.05)
+            while time.monotonic() < deadline:
+                ping = ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "ping"}, timeout=1.0)
+                if ping.get("state") == "streaming":
+                    break
+                time.sleep(0.05)
+
+            sub_plain = socket.create_connection((daemon.ctrl_host, daemon.ctrl_port), timeout=3.0)
+            sub_plain.sendall(b'{"cmd":"subscribe","tail_lines":5,"client_pid":10,"label":"plain"}\n')
+            sub_plain.settimeout(2.0)
+
+            sub_struct = socket.create_connection((daemon.ctrl_host, daemon.ctrl_port), timeout=3.0)
+            sub_struct.sendall(b'{"cmd":"subscribe","tail_lines":5,"client_pid":11,"label":"struct","structured_events":true}\n')
+            sub_struct.settimeout(2.0)
+
+            struct_buf = self._read_socket_until(sub_struct, paths.BROKER_REPLAY_END_SENTINEL)
+            self.assertIn("hist-1", struct_buf)
+            self.assertIn(paths.BROKER_REPLAY_END_SENTINEL, struct_buf)
+
+            ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "pause", "timeout": 10}, timeout=2.0)
+            daemon._broadcast_structured_state()
+            daemon._broadcast_structured_state()
+            ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "resume"}, timeout=2.0)
+
+            broken_fh = self._make_failing_log_fh("RAMDisk gone")
+            old_fh = daemon._log_fh
+            with daemon._log_lock:
+                daemon._log_fh = broken_fh
+            old_fh.close()
+            daemon._emit_device_line("AFTER_FAILOVER_LINE")
+
+            struct_buf = self._read_socket_until(sub_struct, "AFTER_FAILOVER_LINE", existing=struct_buf)
+            struct_lines = struct_buf.splitlines()[1:]
+            state_events = [
+                json.loads(ln[len(paths.BROKER_STATE_PREFIX) : -len(" ===")])
+                for ln in struct_lines
+                if ln.startswith(paths.BROKER_STATE_PREFIX) and ln.endswith(" ===")
+            ]
+            states_seen = [ev["state"] for ev in state_events]
+            self.assertIn("paused", states_seen)
+            self.assertTrue(any(ev["log_storage"] == "disk" for ev in state_events))
+            for prev_ev, cur_ev in zip(state_events, state_events[1:]):
+                self.assertNotEqual(prev_ev, cur_ev)
+
+            plain_buf = self._read_socket_until(sub_plain, "AFTER_FAILOVER_LINE")
+            self.assertNotIn(paths.BROKER_REPLAY_END_SENTINEL, plain_buf)
+            self.assertNotIn(paths.BROKER_STATE_PREFIX, plain_buf)
+
+            with open(daemon.log_file, "r", encoding="utf-8") as fh:
+                disk_txt = fh.read()
+            self.assertNotIn(paths.BROKER_REPLAY_END_SENTINEL, disk_txt)
+            self.assertNotIn(paths.BROKER_STATE_PREFIX, disk_txt)
+            self.assertIn("AFTER_FAILOVER_LINE", disk_txt)
+        finally:
+            if sub_plain is not None:
+                sub_plain.close()
+            if sub_struct is not None:
+                sub_struct.close()
+            try:
+                ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "stop"}, timeout=2.0)
+            except Exception:
+                pass
+            t.join(timeout=3.0)
+            srv.close()
+
+    def test_structured_events_state_change_during_replay(self) -> None:
+        log_path = os.path.join(self.tmp_root, "replay_race.log")
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write("[2026-01-01 00:00:00.000] replay-line-1\n")
+        daemon = daemon_mod.SerialBrokerDaemon("rfc2217://127.0.0.1:44109?ign_set_control", 74880, log_path)
+        daemon._state = "streaming"
+
+        s_client, s_server = socket.socketpair()
+        s_client.settimeout(2.0)
+
+        orig_send = daemon_mod.Subscriber.send_line
+
+        def _mutate_during_replay(sub_self, line):
+            ok = orig_send(sub_self, line)
+            if "replay-line-1" in line:
+                with daemon._lock:
+                    daemon._state = "leased"
+                    daemon._lease_holder = {"pid": 77, "reason": "esptool", "since": "now"}
+            return ok
+
+        def _run_sub():
+            with mock.patch.object(daemon_mod.Subscriber, "send_line", autospec=True, side_effect=_mutate_during_replay):
+                daemon._handle_subscribe(
+                    s_server,
+                    {"cmd": "subscribe", "tail_lines": 5, "client_pid": 99, "label": "race", "structured_events": True},
+                )
+
+        t = threading.Thread(target=_run_sub, daemon=True)
+        t.start()
+        try:
+            buf = self._read_socket_until(s_client, paths.BROKER_STATE_PREFIX, timeout=2.0)
+            lines = buf.splitlines()
+            replay_idx = next(i for i, ln in enumerate(lines) if ln == paths.BROKER_REPLAY_END_SENTINEL)
+            state_idx = next(i for i, ln in enumerate(lines) if ln.startswith(paths.BROKER_STATE_PREFIX))
+            self.assertEqual(state_idx, replay_idx + 1)
+            payload = json.loads(lines[state_idx][len(paths.BROKER_STATE_PREFIX) : -len(" ===")])
+            self.assertEqual(payload["state"], "leased")
+            self.assertEqual(payload["lease_holder"]["pid"], 77)
+        finally:
+            daemon._stop_evt.set()
+            s_client.close()
+            s_server.close()
+            t.join(timeout=2.0)
 
 
 if __name__ == "__main__":

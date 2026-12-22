@@ -1,0 +1,97 @@
+"""Path resolution, target-key canonicalization, and shared constants for serial_monitor."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import os
+import re
+from urllib.parse import urlsplit
+
+DEFAULT_BAUD = 74880
+DEFAULT_IDLE_TIMEOUT = 60.0
+DEFAULT_PAUSE_TIMEOUT = 300.0
+MAX_LOG_BYTES = 16 * 1024 * 1024  # 16 MB rolling cap
+
+BROKER_STOP_SENTINEL = "=== [BROKER_STOPPED] ==="
+BROKER_REPLAY_END_SENTINEL = "=== [BROKER_REPLAY_END] ==="
+BROKER_STATE_PREFIX = "=== [BROKER_STATE] "
+
+FACADE_SCRIPT_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.dirname(__file__)), "serial_monitor.py")
+)
+
+
+def resolve_app_data_dir() -> str:
+    env_val = (os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip()
+    if env_val:
+        return os.path.abspath(env_val)
+    return os.path.join(os.path.expanduser("~"), ".gemini", "antigravity")
+
+
+def resolve_data_dir() -> str:
+    # CLI strictly resolves from ANTIGRAVITY_APP_DATA_DIR -> ~/.gemini/antigravity;
+    # NEVER read ANTIGRAVITY_EXECUTABLE_DATA_DIR (prevents cross-plugin env leakage).
+    return os.path.join(resolve_app_data_dir(), "sidecar_data", "serial-monitor", "monitor", "data")
+
+
+def resolve_runtime_dir() -> str:
+    return os.path.join(resolve_data_dir(), "runtime")
+
+
+def resolve_disk_log_dir() -> str:
+    return os.path.join(resolve_data_dir(), "logs")
+
+
+def canonical_target_key(port_spec: str) -> str:
+    """Normalize a serial port or RFC2217 URL so query flags map to the same physical target."""
+    spec = port_spec.strip()
+    if "://" in spec:
+        parts = urlsplit(spec)
+        scheme = parts.scheme.lower()
+        netloc = parts.netloc.lower()
+        path = parts.path or ""
+        return f"{scheme}://{netloc}{path}"
+    return spec.lower()
+
+
+def key_digest(target_key: str) -> str:
+    return hashlib.sha1(target_key.encode("utf-8")).hexdigest()[:16]
+
+
+def runtime_file_for_key(prefix: str, target_key: str, ext: str) -> str:
+    rdir = resolve_runtime_dir()
+    os.makedirs(rdir, exist_ok=True)
+    suffix = ext if ext.startswith(".") else f".{ext}"
+    return os.path.join(rdir, f"{prefix}_{key_digest(target_key)}{suffix}")
+
+
+def state_file_for_key(target_key: str) -> str:
+    return runtime_file_for_key("mon", target_key, ".json")
+
+
+def spawn_lock_file_for_key(target_key: str) -> str:
+    return runtime_file_for_key("spawn", target_key, ".lock")
+
+
+def upload_lock_file_for_key(target_key: str) -> str:
+    return runtime_file_for_key("upload", target_key, ".lock")
+
+
+def log_filename_for_key(target_key: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", target_key).strip("_") or "target"
+    return f"{safe}_{key_digest(target_key)[:8]}.log"
+
+
+def default_log_file_for_key(target_key: str) -> str:
+    ldir = resolve_disk_log_dir()
+    os.makedirs(ldir, exist_ok=True)
+    return os.path.join(ldir, log_filename_for_key(target_key))
+
+
+def now_ts() -> str:
+    return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def normalize_start_ft(val: object) -> str:
+    return str(val).strip() if val is not None else ""
