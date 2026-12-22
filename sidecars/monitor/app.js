@@ -10,9 +10,38 @@
 (() => {
   const TARGETS_POLL_MS = 2500;
   const MAX_CLIENT_LINES = 5000;
+  const CONFIRM_GUARD_MS = 250;
+  const CONFIRM_TIMEOUT_MS = 1500;
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const PIN_SVG_PATH_D =
+    'M9.828.722a.5.5 0 0 1 .354.146l4.95 4.95a.5.5 0 0 1-.707.707l-.707-.707-3.182 3.182.707 2.829a.5.5 0 0 1-.838.474l-2.475-2.475-3.535 3.535a.5.5 0 0 1-.707-.707l3.535-3.535L4.16 6.544a.5.5 0 0 1 .474-.838l2.829.707 3.182-3.182-.707-.707a.5.5 0 0 1 .354-.854z';
   const PRESET_BAUDS = new Set(['9600', '57600', '74880', '115200', '230400', '460800', '921600']);
+  const NATURAL_COLLATOR =
+    typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
+      ? new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+      : { compare: (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' }) };
+  const SORT_LABELS = { endpoint: 'IP / Host', nickname: 'Nickname' };
 
   const $ = (id) => document.getElementById(id);
+  const h = (tag, cls, text, ...kids) => {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = String(text);
+    if (kids.length) el.append(...kids);
+    return el;
+  };
+
+  function createPinSvg() {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'chip-pin-svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('fill', 'currentColor');
+    path.setAttribute('d', PIN_SVG_PATH_D);
+    svg.appendChild(path);
+    return svg;
+  }
 
   const clientId = `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -20,6 +49,10 @@
     targets: [],
     selectedKey: null,
     initialLoadDone: false,
+    sortBy: 'endpoint',
+    sortDir: 'asc',
+    sortEpoch: 0,
+    sortInFlight: 0,
 
     // Stream state for selectedKey
     attached: false,
@@ -33,12 +66,12 @@
     pollAbort: null,
 
     // Log buffer & viewport state
-    lines: [], // { seq, ts, fullTs, kind, text, plainText }
+    lines: [], // { seq, ts, fullTs, kind, text, plainText, _matched }
     clearedUpToSeq: 0,
     pendingRenderQueue: [],
     rafScheduled: false,
     following: true,
-    unreadCount: 0,
+    scrolledUnreadCount: 0,
 
     // View toggles & search/highlight/filter
     showTs: true,
@@ -46,13 +79,19 @@
     filterOnly: false,
     filterRaw: '',
     querySpec: null,
+    filterMatchCount: 0,
+    filterTotalPool: 0,
 
     // Drawer / toast / visibility
     drawerOpen: false,
     toastTimer: null,
     actionBusy: false,
+    pinBusy: false,
+    unreadDivider: null, // { seq: number | null, count: number } | null
+    unreadDividerRendered: false,
     paneVisible: true,
     pausedByHide: false,
+    hiddenPinnedKeys: [],
     hideDetachTimer: null,
   };
 
@@ -290,6 +329,128 @@
     }
   }
 
+  const twoClickControls = [];
+
+  function createTwoClickControl({
+    btn,
+    labelEl,
+    idleLabel,
+    armedLabel,
+    idleAria,
+    armedAria,
+    onDisarm = null,
+  }) {
+    if (btn) {
+      btn.style?.setProperty?.('--two-click-ms', `${CONFIRM_TIMEOUT_MS}ms`);
+    }
+    const targetLabelEl = labelEl || btn?.querySelector?.('.confirm-label') || btn;
+    const ctrl = {
+      armed: false,
+      armedAt: 0,
+      armedKey: '',
+      timerId: null,
+      clearTimer() {
+        if (this.timerId !== null) {
+          clearTimeout(this.timerId);
+          this.timerId = null;
+        }
+      },
+      disarm() {
+        this.clearTimer();
+        if (!this.armed) return;
+        this.armed = false;
+        this.armedAt = 0;
+        this.armedKey = '';
+        btn?.classList?.remove('armed');
+        if (btn && idleAria) btn.setAttribute('aria-label', idleAria);
+        if (targetLabelEl) targetLabelEl.textContent = idleLabel;
+        if (onDisarm) onDisarm();
+      },
+      arm(key = '') {
+        for (const other of twoClickControls) {
+          if (other !== this) other.disarm();
+        }
+        this.clearTimer();
+        this.armed = true;
+        this.armedAt = Date.now();
+        this.armedKey = String(key || '');
+        btn?.classList?.remove('armed');
+        void btn?.offsetWidth;
+        btn?.classList?.add('armed');
+        if (btn && armedAria) btn.setAttribute('aria-label', armedAria);
+        if (targetLabelEl) targetLabelEl.textContent = armedLabel;
+        this.timerId = setTimeout(() => {
+          this.timerId = null;
+          this.disarm();
+        }, CONFIRM_TIMEOUT_MS);
+      },
+      handleClick(key, onConfirmed) {
+        if (!btn || btn.disabled || state.actionBusy) return;
+        const normKey = String(key || '');
+        if (!this.armed || this.armedKey !== normKey) {
+          this.arm(normKey);
+          return;
+        }
+        if (Date.now() - this.armedAt < CONFIRM_GUARD_MS) {
+          return;
+        }
+        this.disarm();
+        onConfirmed();
+      },
+    };
+    twoClickControls.push(ctrl);
+    return ctrl;
+  }
+
+  function disarmAllTwoClick() {
+    for (const ctrl of twoClickControls) {
+      ctrl.disarm();
+    }
+  }
+
+  const stopBrokerCtrl = createTwoClickControl({
+    btn: $('btn-stop'),
+    labelEl: $('btn-stop-label'),
+    idleLabel: 'Stop',
+    armedLabel: 'Confirm',
+    idleAria: 'Stop background broker daemon and release remote port (click twice to confirm)',
+    armedAria: 'Confirm stopping background broker daemon',
+  });
+
+  function computeUnreadDividerSeq(lines, unreadCount) {
+    if (!Array.isArray(lines) || lines.length === 0 || unreadCount <= 0) return null;
+    let count = 0;
+    let earliestDeviceSeq = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const entry = lines[i];
+      if (entry?.kind === 'device') {
+        earliestDeviceSeq = entry.seq;
+        count++;
+        if (count >= unreadCount) {
+          return entry.seq;
+        }
+      }
+    }
+    return earliestDeviceSeq;
+  }
+
+  function buildUnreadDividerElement(count) {
+    const row = h(
+      'div',
+      'unread-divider',
+      null,
+      h('span', 'unread-divider-line'),
+      h('span', 'unread-divider-label', `${count} new message${count === 1 ? '' : 's'}`),
+      h('span', 'unread-divider-line')
+    );
+    row.setAttribute('role', 'separator');
+    return row;
+  }
+
+  function formatUnreadBadge(count) {
+    return count > 99 ? '99+' : String(count);
+  }
+
   function formatBytes(n) {
     const bytes = Number(n) || 0;
     if (bytes < 1024) return `${bytes} B`;
@@ -378,8 +539,7 @@
 
   // ---------- DOM Log Rendering ----------
   function buildLineElement(entry, evalRes) {
-    const row = document.createElement('div');
-    row.className = `log-line kind-${entry.kind}`;
+    const row = h('div', `log-line kind-${entry.kind}`);
     row.dataset.seq = String(entry.seq);
 
     if (evalRes?.matched) {
@@ -399,8 +559,7 @@
     }
 
     if (entry.ts) {
-      const tsEl = document.createElement('span');
-      tsEl.className = 'log-ts';
+      const tsEl = h('span', 'log-ts');
       appendSegmentsWithHighlights(
         tsEl,
         [{ text: entry.ts, fgClass: '', bold: false, dim: false }],
@@ -410,8 +569,7 @@
       row.appendChild(tsEl);
     }
 
-    const txtEl = document.createElement('span');
-    txtEl.className = 'log-text';
+    const txtEl = h('span', 'log-text');
     if (entry.kind === 'mark') {
       appendSegmentsWithHighlights(
         txtEl,
@@ -431,7 +589,7 @@
     return row;
   }
 
-  function updateFilterCounter() {
+  function renderFilterCounter() {
     const countEl = $('filter-count');
     const clearBtn = $('filter-clear');
     const hasQuery = Boolean(state.querySpec);
@@ -440,16 +598,7 @@
       countEl.classList.add('hidden');
       return;
     }
-    let totalPool = 0;
-    let matched = 0;
-    for (const entry of state.lines) {
-      if (entry.seq <= state.clearedUpToSeq) continue;
-      totalPool++;
-      if (evaluateEntryMatch(entry).matched) {
-        matched++;
-      }
-    }
-    countEl.textContent = `${matched}/${totalPool}`;
+    countEl.textContent = `${state.filterMatchCount}/${state.filterTotalPool}`;
     countEl.classList.remove('hidden');
   }
 
@@ -457,9 +606,9 @@
     const pill = $('follow-pill');
     if (state.following) {
       pill.classList.add('hidden');
-      state.unreadCount = 0;
+      state.scrolledUnreadCount = 0;
     } else {
-      pill.textContent = state.unreadCount > 0 ? `↓ Follow (${state.unreadCount} new)` : '↓ Jump to bottom';
+      pill.textContent = state.scrolledUnreadCount > 0 ? `↓ Follow (${state.scrolledUnreadCount} new)` : '↓ Jump to bottom';
       pill.classList.remove('hidden');
     }
   }
@@ -468,12 +617,27 @@
     const vp = $('log-viewport');
     vp.scrollTop = vp.scrollHeight;
     state.following = true;
-    state.unreadCount = 0;
+    state.scrolledUnreadCount = 0;
     updateFollowPill();
+  }
+
+  function appendMatchedEntry(frag, entry, evalRes) {
+    if (state.filterOnly && state.querySpec && !evalRes.matched) return false;
+    const divSeq = state.unreadDivider?.seq;
+    const divCount = state.unreadDivider?.count || 0;
+    if (!state.unreadDividerRendered && divCount > 0 && divSeq !== null && entry.seq >= divSeq) {
+      frag.appendChild(buildUnreadDividerElement(divCount));
+      state.unreadDividerRendered = true;
+    }
+    frag.appendChild(buildLineElement(entry, evalRes));
+    return true;
   }
 
   function renderFullViewport() {
     state.pendingRenderQueue = [];
+    state.unreadDividerRendered = false;
+    state.filterMatchCount = 0;
+    state.filterTotalPool = 0;
     const vp = $('log-viewport');
     vp.textContent = '';
 
@@ -482,31 +646,35 @@
     for (const entry of state.lines) {
       if (entry.seq <= state.clearedUpToSeq) continue;
       const evalRes = evaluateEntryMatch(entry);
-      if (state.filterOnly && state.querySpec && !evalRes.matched) continue;
-      frag.appendChild(buildLineElement(entry, evalRes));
-      count++;
+      entry._matched = Boolean(evalRes.matched);
+      state.filterTotalPool++;
+      if (entry._matched) {
+        state.filterMatchCount++;
+      }
+      if (appendMatchedEntry(frag, entry, evalRes)) {
+        count++;
+      }
     }
 
     if (count === 0) {
-      const hint = document.createElement('div');
-      hint.className = 'log-empty-hint';
+      let emptyText;
       if (state.filterOnly && state.querySpec) {
-        hint.textContent = 'No lines match the current filter.';
+        emptyText = 'No lines match the current filter.';
       } else if (state.connecting) {
-        hint.textContent = 'Connecting to serial broker…';
+        emptyText = 'Connecting to serial broker…';
       } else if (state.attached) {
-        hint.textContent = 'Attached — waiting for UART output…';
+        emptyText = 'Attached — waiting for UART output…';
       } else {
         const tgt = getSelectedTarget();
-        hint.textContent = tgt?.active
+        emptyText = tgt?.active
           ? 'Broker is running in background. Click Attach to stream live output.'
           : 'Broker is idle. Click Start to connect to this board.';
       }
-      frag.appendChild(hint);
+      frag.appendChild(h('div', 'log-empty-hint', emptyText));
     }
 
     vp.appendChild(frag);
-    updateFilterCounter();
+    renderFilterCounter();
     if (state.following) {
       scrollToBottom();
     } else {
@@ -529,9 +697,9 @@
     for (const entry of batch) {
       if (entry.seq <= state.clearedUpToSeq) continue;
       const evalRes = evaluateEntryMatch(entry);
-      if (state.filterOnly && state.querySpec && !evalRes.matched) continue;
-      frag.appendChild(buildLineElement(entry, evalRes));
-      appended++;
+      if (appendMatchedEntry(frag, entry, evalRes)) {
+        appended++;
+      }
     }
 
     if (appended > 0) {
@@ -539,17 +707,22 @@
       vp.appendChild(frag);
 
       // Trim excess DOM nodes when exceeding MAX_CLIENT_LINES
+      let prevDomCount = vp.childElementCount;
       while (vp.childElementCount > MAX_CLIENT_LINES) {
-        vp.firstElementChild?.remove();
+        const first = vp.firstElementChild;
+        if (!first) break;
+        first.remove();
+        if (vp.childElementCount >= prevDomCount) break;
+        prevDomCount = vp.childElementCount;
       }
     }
 
-    updateFilterCounter();
+    renderFilterCounter();
 
     if (state.following) {
       vp.scrollTop = vp.scrollHeight;
     } else if (appended > 0) {
-      state.unreadCount += appended;
+      state.scrolledUnreadCount += appended;
       updateFollowPill();
     }
   }
@@ -564,13 +737,29 @@
       const entry = {
         ...raw,
         plainText: stripAnsi(raw.text),
+        _matched: false,
       };
+      if (entry.seq > state.clearedUpToSeq) {
+        entry._matched = Boolean(evaluateEntryMatch(entry).matched);
+        state.filterTotalPool++;
+        if (entry._matched) {
+          state.filterMatchCount++;
+        }
+      }
       state.lines.push(entry);
       state.pendingRenderQueue.push(entry);
     }
 
     if (state.lines.length > MAX_CLIENT_LINES) {
-      state.lines.splice(0, state.lines.length - MAX_CLIENT_LINES);
+      const evicted = state.lines.splice(0, state.lines.length - MAX_CLIENT_LINES);
+      for (const item of evicted) {
+        if (item.seq > state.clearedUpToSeq) {
+          state.filterTotalPool = Math.max(0, state.filterTotalPool - 1);
+          if (item._matched) {
+            state.filterMatchCount = Math.max(0, state.filterMatchCount - 1);
+          }
+        }
+      }
     }
 
     if (!state.rafScheduled && state.pendingRenderQueue.length > 0) {
@@ -580,6 +769,120 @@
   }
 
   // ---------- Target & Toolbar UI Rendering ----------
+  function normalizeSortBy(val) {
+    const s = String(val || '').trim().toLowerCase();
+    return s === 'nickname' ? 'nickname' : 'endpoint';
+  }
+
+  function normalizeSortDir(val) {
+    const s = String(val || '').trim().toLowerCase();
+    return s === 'desc' ? 'desc' : 'asc';
+  }
+
+  function parseIpv4SortableInt(host) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(host || '').trim());
+    if (!m) return null;
+    const o1 = Number(m[1]);
+    const o2 = Number(m[2]);
+    const o3 = Number(m[3]);
+    const o4 = Number(m[4]);
+    if (o1 > 255 || o2 > 255 || o3 > 255 || o4 > 255) return null;
+    return (((o1 << 24) >>> 0) + (o2 << 16) + (o3 << 8) + o4) >>> 0;
+  }
+
+  function getEndpointSortParts(item) {
+    const host = String(item?.host || item?.displayEndpoint || '').trim();
+    const ip = parseIpv4SortableInt(host);
+    let group = 1;
+    if (ip !== null) group = 0;
+    else if (item?.isRemote === false) group = 2;
+    const port = typeof item?.port === 'number' && Number.isFinite(item.port) ? item.port : -1;
+    return { host, ip, group, port, targetKey: String(item?.targetKey || '') };
+  }
+
+  function compareEndpoints(a, b) {
+    const pa = getEndpointSortParts(a);
+    const pb = getEndpointSortParts(b);
+    if (pa.group !== pb.group) return pa.group - pb.group;
+    if (pa.group === 0) {
+      if (pa.ip !== pb.ip) return pa.ip - pb.ip;
+    } else {
+      const hostCmp = NATURAL_COLLATOR.compare(pa.host, pb.host);
+      if (hostCmp !== 0) return hostCmp;
+    }
+    if (pa.port !== pb.port) return pa.port - pb.port;
+    return NATURAL_COLLATOR.compare(pa.targetKey, pb.targetKey);
+  }
+
+  function sortTargetsList(list, sortBy, sortDir) {
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const by = normalizeSortBy(sortBy);
+    const sign = normalizeSortDir(sortDir) === 'desc' ? -1 : 1;
+    return [...list].sort((a, b) => {
+      if (by === 'nickname') {
+        const nickA = String(a?.nickname || '').trim();
+        const nickB = String(b?.nickname || '').trim();
+        if (nickA && nickB) {
+          const nickCmp = NATURAL_COLLATOR.compare(nickA, nickB) * sign;
+          if (nickCmp !== 0) return nickCmp;
+        } else if (nickA !== nickB) {
+          return nickA ? -1 : 1;
+        }
+        return compareEndpoints(a, b);
+      }
+      const epCmp = compareEndpoints(a, b) * sign;
+      if (epCmp !== 0) return epCmp;
+      return NATURAL_COLLATOR.compare(String(a?.targetKey || ''), String(b?.targetKey || ''));
+    });
+  }
+
+  function setTargets(list) {
+    state.targets = sortTargetsList(Array.isArray(list) ? list : [], state.sortBy, state.sortDir);
+  }
+
+  function renderSortControls() {
+    const label = $('sort-key-label');
+    const sel = $('sort-key-select');
+    const dirBtn = $('sort-dir-btn');
+    if (label) label.textContent = SORT_LABELS[state.sortBy] || 'IP / Host';
+    if (sel) sel.value = state.sortBy;
+    if (dirBtn) {
+      const isDesc = state.sortDir === 'desc';
+      dirBtn.textContent = isDesc ? '↓' : '↑';
+      dirBtn.title = isDesc
+        ? 'Sorted descending (click for ascending)'
+        : 'Sorted ascending (click for descending)';
+      dirBtn.setAttribute('aria-label', isDesc ? 'Sort descending; click for ascending' : 'Sort ascending; click for descending');
+    }
+  }
+
+  async function applySortChange(nextSortBy, nextSortDir) {
+    state.sortBy = normalizeSortBy(nextSortBy);
+    state.sortDir = normalizeSortDir(nextSortDir);
+    const epoch = ++state.sortEpoch;
+    state.sortInFlight++;
+    setTargets(state.targets);
+    renderHeaderAndTargets();
+
+    try {
+      const res = await apiJson('/api/targets/sort', {
+        method: 'POST',
+        body: JSON.stringify({ sortBy: state.sortBy, sortDir: state.sortDir }),
+      });
+      if (epoch !== state.sortEpoch) return;
+      state.sortBy = normalizeSortBy(res.sortBy);
+      state.sortDir = normalizeSortDir(res.sortDir);
+      setTargets(state.targets);
+      renderHeaderAndTargets();
+    } catch (err) {
+      if (epoch !== state.sortEpoch) return;
+      showToast(err.message || 'Failed to update sort order', true);
+      refreshTargets();
+    } finally {
+      state.sortInFlight = Math.max(0, state.sortInFlight - 1);
+    }
+  }
+
   function getSelectedTarget() {
     if (!state.selectedKey) return null;
     return state.targets.find((t) => t.targetKey === state.selectedKey) || null;
@@ -591,14 +894,15 @@
       return {
         pid: state.liveBroker.pid,
         state: state.liveBroker.state || 'streaming',
+        unresponsive: Boolean(state.liveBroker.unresponsive || state.liveBroker.state === 'unresponsive'),
         baud: state.liveBroker.baud || target.configuredBaud,
-        watcherCount: Number(state.liveBroker.watcher_count ?? state.liveBroker.watcherCount ?? 0),
+        watcherCount: Number(state.liveBroker.watcherCount ?? 0),
         watchers: state.liveBroker.watchers || [],
-        leaseHolder: state.liveBroker.lease_holder || state.liveBroker.leaseHolder || null,
-        linesLogged: Number(state.liveBroker.lines_logged ?? state.liveBroker.linesLogged ?? 0),
-        bytesRx: Number(state.liveBroker.bytes_rx ?? state.liveBroker.bytesRx ?? 0),
-        logFile: state.liveBroker.log_file || state.liveBroker.logFile || null,
-        logStorage: state.liveBroker.log_storage || state.liveBroker.logStorage || null,
+        leaseHolder: state.liveBroker.leaseHolder || null,
+        linesLogged: Number(state.liveBroker.linesLogged ?? 0),
+        bytesRx: Number(state.liveBroker.bytesRx ?? 0),
+        logFile: state.liveBroker.logFile || null,
+        logStorage: state.liveBroker.logStorage || null,
       };
     }
     return target.broker || null;
@@ -618,43 +922,84 @@
       badge.classList.remove('live');
     }
 
+    const row = $('target-row');
     const strip = $('target-strip');
     strip.textContent = '';
     if (state.targets.length === 0) {
+      if (row) row.classList.add('hidden');
       strip.classList.add('hidden');
     } else {
+      if (row) row.classList.remove('hidden');
       strip.classList.remove('hidden');
       for (const t of state.targets) {
-        const chip = document.createElement('button');
-        chip.type = 'button';
-        chip.className = `target-chip${t.targetKey === state.selectedKey ? ' selected' : ''}`;
+        const isSelected = t.targetKey === state.selectedKey;
+        const isPinned = Boolean(t.pinned);
+        const isUnresponsive = Boolean(t.broker?.unresponsive || t.broker?.state === 'unresponsive');
+        const unreadCount = !isSelected && t.active ? Math.max(0, Number(t.unreadCount || 0)) : 0;
+
+        const chip = h('div', `target-chip${isSelected ? ' selected' : ''}${isPinned ? ' pinned' : ''}`);
         chip.setAttribute('role', 'tab');
-        chip.setAttribute('aria-selected', t.targetKey === state.selectedKey ? 'true' : 'false');
+        chip.setAttribute('tabindex', '0');
+        chip.setAttribute('aria-selected', isSelected ? 'true' : 'false');
 
         const bState = t.broker?.state || (t.active ? 'streaming' : 'idle');
-        const dot = document.createElement('span');
-        dot.className = `chip-dot ${t.active ? bState : 'idle'}`;
-        chip.appendChild(dot);
-
+        const statusClass = t.active ? bState : 'idle';
         const nick = (t.nickname || '').trim();
-        const titleSpan = document.createElement('span');
-        titleSpan.className = 'chip-title';
-        titleSpan.textContent = nick || t.displayEndpoint;
-        chip.appendChild(titleSpan);
+        const labelName = nick || t.displayEndpoint;
+
+        const hoverRing = h('span', 'chip-hover-ring');
+        hoverRing.setAttribute('aria-hidden', 'true');
+        const statusBtn = h(
+          'button',
+          `chip-status ${statusClass}`,
+          null,
+          h('span', `chip-dot ${statusClass}`),
+          hoverRing,
+          createPinSvg()
+        );
+        statusBtn.type = 'button';
+        statusBtn.disabled = isUnresponsive && !isPinned;
+        statusBtn.title = statusBtn.disabled
+          ? 'Broker is unresponsive; click Stop to terminate'
+          : isPinned
+            ? 'Click to unpin'
+            : 'Pin to persist connection';
+        statusBtn.setAttribute('aria-label', isPinned ? `Unpin ${labelName}` : `Pin ${labelName}`);
+        statusBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          togglePinTarget(t);
+        });
+        chip.appendChild(statusBtn);
+
+        chip.appendChild(h('span', 'chip-title', labelName));
 
         const baud = t.activeBaud || t.configuredBaud;
         if (!nick) {
-          const subSpan = document.createElement('span');
-          subSpan.className = 'chip-sub';
-          subSpan.textContent = `${baud}`;
-          chip.appendChild(subSpan);
+          chip.appendChild(h('span', 'chip-sub', `${baud}`));
         }
 
+        if (unreadCount > 0) {
+          chip.appendChild(h('span', `chip-unread-pill ${statusClass}`, formatUnreadBadge(unreadCount)));
+        }
+
+        const pinTag = isPinned ? ' · pinned' : '';
+        const unreadTag =
+          unreadCount > 0 ? ` · ${unreadCount} new message${unreadCount === 1 ? '' : 's'}` : '';
         chip.title = `${nick ? `${nick} — ` : ''}${t.displayEndpoint} @ ${baud} baud (${
           t.active ? `active: ${bState}` : 'saved / idle'
-        })`;
+        }${pinTag})${unreadTag} — Right-click to ${isPinned ? 'unpin' : 'pin'}`;
 
         chip.addEventListener('click', () => handleTargetChipClick(t));
+        chip.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            handleTargetChipClick(t);
+          }
+        });
+        chip.addEventListener('contextmenu', (ev) => {
+          ev.preventDefault();
+          togglePinTarget(t);
+        });
         strip.appendChild(chip);
       }
     }
@@ -663,6 +1008,7 @@
     $('empty-state').classList.toggle('hidden', hasTargets);
     $('monitor-section').classList.toggle('hidden', !hasTargets);
 
+    renderSortControls();
     renderMonitorToolbar();
   }
 
@@ -785,7 +1131,11 @@
     }
 
     $('btn-mark').disabled = busyOrNotRunning || isUnresponsive;
-    $('btn-stop').disabled = busyOrNotRunning;
+    const stopBtn = $('btn-stop');
+    stopBtn.disabled = busyOrNotRunning;
+    if (busyOrNotRunning && stopBrokerCtrl.armed) {
+      stopBrokerCtrl.disarm();
+    }
   }
 
   // ---------- Stream Lifecycle & Long-Poll ----------
@@ -827,6 +1177,13 @@
 
     if (Array.isArray(snap.lines) && snap.lines.length > 0) {
       enqueueLines(snap.lines);
+    }
+
+    if (state.unreadDivider && state.unreadDivider.seq === null && state.lines.length > 0) {
+      state.unreadDivider.seq = computeUnreadDividerSeq(state.lines, state.unreadDivider.count);
+      if (state.unreadDivider.seq !== null) {
+        renderFullViewport();
+      }
     }
 
     if (snap.streamState === 'stopped' || snap.streamState === 'detached') {
@@ -881,19 +1238,58 @@
     }
   }
 
+  function resetLogState() {
+    state.lines = [];
+    state.pendingRenderQueue = [];
+    state.clearedUpToSeq = 0;
+    state.sessionId = null;
+    state.sinceSeq = 0;
+    state.sinceStateSeq = 0;
+    state.following = true;
+    state.scrolledUnreadCount = 0;
+    state.unreadDivider = null;
+    state.unreadDividerRendered = false;
+    state.filterMatchCount = 0;
+    state.filterTotalPool = 0;
+  }
+
+  function applyAttachedSnapshot(res, { resetLogs = false, epoch = null } = {}) {
+    if (resetLogs) {
+      resetLogState();
+    }
+    if (Array.isArray(res?.targets)) {
+      setTargets(res.targets);
+    }
+    if (res?.snapshot?.targetKey) {
+      state.selectedKey = res.snapshot.targetKey;
+    }
+    const unreadCount = Math.max(0, Number(res?.snapshot?.unreadCount || 0));
+    if (unreadCount > 0) {
+      const startSeq =
+        res.snapshot?.unreadStartSeq ??
+        computeUnreadDividerSeq(res.snapshot?.lines || [], unreadCount);
+      state.unreadDivider = { seq: startSeq, count: unreadCount };
+      state.unreadDividerRendered = false;
+    } else {
+      state.unreadDivider = null;
+      state.unreadDividerRendered = false;
+    }
+    state.attached = true;
+    applyStreamSnapshot(res.snapshot);
+    if (state.unreadDivider && !state.unreadDividerRendered && state.lines.length > 0) {
+      renderFullViewport();
+    } else if (state.lines.length === 0) {
+      renderFullViewport();
+    }
+    runStreamLoop(state.selectedKey, epoch ?? state.pollEpoch);
+  }
+
   async function connectToTarget(payload, { resetLogsIfNewTarget = false } = {}) {
     cancelActivePoll();
     const epoch = state.pollEpoch;
 
     if (resetLogsIfNewTarget) {
-      state.lines = [];
-      state.pendingRenderQueue = [];
-      state.clearedUpToSeq = 0;
-      state.sessionId = null;
-      state.sinceSeq = 0;
-      state.sinceStateSeq = 0;
-      state.following = true;
-      state.unreadCount = 0;
+      resetLogState();
     }
 
     state.connecting = true;
@@ -908,18 +1304,7 @@
       if (state.pollEpoch !== epoch) return;
 
       state.connecting = false;
-      if (Array.isArray(res.targets)) {
-        state.targets = res.targets;
-      }
-      if (res.snapshot?.targetKey) {
-        state.selectedKey = res.snapshot.targetKey;
-      }
-      state.attached = true;
-      applyStreamSnapshot(res.snapshot);
-      if (state.lines.length === 0) {
-        renderFullViewport();
-      }
-      runStreamLoop(state.selectedKey, epoch);
+      applyAttachedSnapshot(res, { resetLogs: false, epoch });
     } catch (err) {
       state.connecting = false;
       state.attached = false;
@@ -930,23 +1315,31 @@
   }
 
   async function detachCurrentTarget({ fromAutoHide = false } = {}) {
+    disarmAllTwoClick();
     const key = state.selectedKey;
+    const wasAttached = state.attached;
     cancelActivePoll();
+    if (fromAutoHide) {
+      state.hiddenPinnedKeys = state.targets.filter((t) => t.pinned).map((t) => t.targetKey);
+      state.pausedByHide = wasAttached;
+    } else {
+      state.pausedByHide = false;
+    }
     state.attached = false;
     state.connecting = false;
-    state.pausedByHide = Boolean(fromAutoHide);
     state.streamState = 'detached';
     state.liveBroker = null;
     renderHeaderAndTargets();
 
-    if (!key) return;
+    if (!fromAutoHide && !key) return;
     try {
+      const body = fromAutoHide ? { clientId } : { targetKey: key, clientId };
       const res = await apiJson('/api/detach', {
         method: 'POST',
-        body: JSON.stringify({ targetKey: key, clientId }),
+        body: JSON.stringify(body),
       });
       if (Array.isArray(res.targets)) {
-        state.targets = res.targets;
+        setTargets(res.targets);
       }
       renderHeaderAndTargets();
     } catch (err) {
@@ -956,8 +1349,92 @@
     }
   }
 
+  async function togglePinTarget(target, { forcePinned = null, spawnIfMissing = true, silent = false } = {}) {
+    if (!target || state.pinBusy) return;
+    const nextPinned = forcePinned !== null ? Boolean(forcePinned) : !Boolean(target.pinned);
+    const isSelected = target.targetKey === state.selectedKey;
+    if (nextPinned && (target.broker?.unresponsive || target.broker?.state === 'unresponsive')) {
+      showToast('Broker is unresponsive; click Stop to terminate and clean up', true);
+      return;
+    }
+
+    state.pinBusy = true;
+    renderMonitorToolbar();
+    try {
+      const res = await apiJson('/api/pin', {
+        method: 'POST',
+        body: JSON.stringify({
+          targetKey: target.targetKey,
+          clientId,
+          pinned: nextPinned,
+          activeView: isSelected,
+          spawnIfMissing,
+        }),
+      });
+      if (Array.isArray(res.targets)) {
+        setTargets(res.targets);
+      }
+      if (target.targetKey === state.selectedKey && nextPinned && res.snapshot && !state.attached) {
+        cancelActivePoll();
+        applyAttachedSnapshot(res, { resetLogs: false, epoch: state.pollEpoch });
+      }
+      if (!silent) {
+        showToast(
+          nextPinned
+            ? 'Pinned — connection stays alive across tab switches'
+            : 'Unpinned',
+          false,
+          2000
+        );
+      }
+    } catch (err) {
+      if (!silent) {
+        showToast(err.message || 'Failed to update pin state', true);
+      }
+    } finally {
+      state.pinBusy = false;
+      renderHeaderAndTargets();
+    }
+  }
+
   async function handleTargetChipClick(target) {
     const switching = state.selectedKey !== target.targetKey;
+    if (switching) {
+      disarmAllTwoClick();
+    }
+    const isUnresponsive = Boolean(target?.broker?.unresponsive || target?.broker?.state === 'unresponsive');
+    if (isUnresponsive) {
+      const wasAttached = state.attached;
+      cancelActivePoll();
+      closeMarkBar();
+      state.selectedKey = target.targetKey;
+      state.pausedByHide = false;
+      state.attached = false;
+      state.connecting = false;
+      state.streamState = 'detached';
+      state.liveBroker = null;
+      resetLogState();
+      renderHeaderAndTargets();
+      renderFullViewport();
+      if (wasAttached) {
+        try {
+          const res = await apiJson('/api/detach', {
+            method: 'POST',
+            body: JSON.stringify({ clientId, keepPinned: true }),
+          });
+          if (Array.isArray(res.targets)) {
+            setTargets(res.targets);
+          }
+        } catch {
+          // Best-effort detach when selecting an unresponsive broker
+        }
+        renderHeaderAndTargets();
+        renderFullViewport();
+      }
+      showToast('Broker is unresponsive; click Stop to terminate and clean up', true);
+      return;
+    }
+
     state.selectedKey = target.targetKey;
     state.pausedByHide = false;
     if (switching) {
@@ -977,8 +1454,14 @@
   // ---------- Target Discovery Polling ----------
   async function refreshTargets() {
     try {
-      const data = await apiJson('/api/targets', { method: 'GET' });
-      state.targets = Array.isArray(data.targets) ? data.targets : [];
+      const reqSortEpoch = state.sortEpoch;
+      const qs = new URLSearchParams({ clientId });
+      const data = await apiJson(`/api/targets?${qs.toString()}`, { method: 'GET' });
+      if (reqSortEpoch === state.sortEpoch && state.sortInFlight === 0) {
+        if (data.sortBy !== undefined) state.sortBy = normalizeSortBy(data.sortBy);
+        if (data.sortDir !== undefined) state.sortDir = normalizeSortDir(data.sortDir);
+      }
+      setTargets(Array.isArray(data.targets) ? data.targets : []);
 
       if (!state.initialLoadDone) {
         state.initialLoadDone = true;
@@ -1024,13 +1507,31 @@
         state.liveBroker = sel.broker;
       }
 
-      // If the user was previously attached, collapsed/hid the side pane, and reopened it while the broker is still active
-      if (state.paneVisible && state.pausedByHide && !state.attached && !state.connecting && state.selectedKey) {
-        const cur = getSelectedTarget();
+      // If the user hid the side pane and reopened it while previously pinned/attached brokers are still active
+      if (
+        state.paneVisible &&
+        (state.pausedByHide || state.hiddenPinnedKeys.length > 0) &&
+        !state.connecting
+      ) {
+        const wasPausedByHide = state.pausedByHide;
+        const restorePinned = [...state.hiddenPinnedKeys];
         state.pausedByHide = false;
-        if (cur?.active) {
-          connectToTarget({ targetKey: cur.targetKey, spawnIfMissing: false }, { resetLogsIfNewTarget: false });
-          return;
+        state.hiddenPinnedKeys = [];
+
+        const restoredSelected = restorePinned.includes(state.selectedKey);
+        for (const k of restorePinned) {
+          const tgt = state.targets.find((t) => t.targetKey === k);
+          if (tgt?.active && !tgt.broker?.unresponsive) {
+            await togglePinTarget(tgt, { forcePinned: true, spawnIfMissing: false, silent: true });
+          }
+        }
+
+        if (wasPausedByHide && !restoredSelected && !state.attached && state.selectedKey) {
+          const cur = getSelectedTarget();
+          if (cur?.active && !cur.broker?.unresponsive) {
+            connectToTarget({ targetKey: cur.targetKey, spawnIfMissing: false }, { resetLogsIfNewTarget: false });
+            return;
+          }
         }
       }
 
@@ -1128,12 +1629,13 @@
         method: 'POST',
         body: JSON.stringify({
           targetKey: target.targetKey,
+          clientId,
           action,
           ...extra,
         }),
       });
       if (Array.isArray(res.targets)) {
-        state.targets = res.targets;
+        setTargets(res.targets);
       }
       if (action === 'stop') {
         cancelActivePoll();
@@ -1170,6 +1672,20 @@
   $('refresh-btn').addEventListener('click', () => {
     refreshTargets();
   });
+
+  const sortKeySelect = $('sort-key-select');
+  if (sortKeySelect) {
+    sortKeySelect.addEventListener('change', () => {
+      applySortChange(sortKeySelect.value, state.sortDir);
+    });
+  }
+
+  const sortDirBtn = $('sort-dir-btn');
+  if (sortDirBtn) {
+    sortDirBtn.addEventListener('click', () => {
+      applySortChange(state.sortBy, state.sortDir === 'desc' ? 'asc' : 'desc');
+    });
+  }
 
   $('toggle-drawer-btn').addEventListener('click', () => {
     if (state.drawerOpen) closeDrawer();
@@ -1228,9 +1744,9 @@
       const spec = readDrawerSpec();
       const res = await apiJson('/api/targets/save', {
         method: 'POST',
-        body: JSON.stringify(spec),
+        body: JSON.stringify({ ...spec, clientId }),
       });
-      state.targets = res.targets || state.targets;
+      setTargets(res.targets || state.targets);
       state.selectedKey = res.targetKey || state.selectedKey;
       closeDrawer();
       renderHeaderAndTargets();
@@ -1247,9 +1763,9 @@
     try {
       const res = await apiJson('/api/targets/delete', {
         method: 'POST',
-        body: JSON.stringify({ targetKey: prevKey }),
+        body: JSON.stringify({ targetKey: prevKey, clientId }),
       });
-      state.targets = res.targets || [];
+      setTargets(res.targets || []);
       if (state.selectedKey === prevKey && !state.targets.some((t) => t.targetKey === prevKey)) {
         state.selectedKey = state.targets[0]?.targetKey || null;
       }
@@ -1266,10 +1782,9 @@
     ev.preventDefault();
     try {
       const spec = readDrawerSpec();
-      const shouldSave = Boolean(spec.nickname || spec.prevTargetKey);
       closeDrawer();
       await connectToTarget(
-        { ...spec, save: shouldSave || true },
+        { ...spec, save: true },
         { resetLogsIfNewTarget: spec.prevTargetKey !== state.selectedKey }
       );
     } catch (err) {
@@ -1324,7 +1839,11 @@
   $('mark-cancel').addEventListener('click', () => closeMarkBar());
 
   $('btn-stop').addEventListener('click', () => {
-    runAction('stop', {}, 'Serial broker stopped');
+    const tgt = getSelectedTarget();
+    if (!tgt) return;
+    stopBrokerCtrl.handleClick(tgt.targetKey, () => {
+      runAction('stop', {}, 'Serial broker stopped');
+    });
   });
 
   // Search / Highlight / Filter & Viewport Options
@@ -1364,7 +1883,9 @@
 
   $('btn-clear').addEventListener('click', () => {
     state.clearedUpToSeq = state.sinceSeq;
-    state.unreadCount = 0;
+    state.scrolledUnreadCount = 0;
+    state.unreadDivider = null;
+    state.unreadDividerRendered = false;
     renderFullViewport();
   });
 
@@ -1374,7 +1895,7 @@
     const atBottom = distFromBottom <= 28;
     if (atBottom !== state.following) {
       state.following = atBottom;
-      if (atBottom) state.unreadCount = 0;
+      if (atBottom) state.scrolledUnreadCount = 0;
       updateFollowPill();
     }
   });
@@ -1409,10 +1930,11 @@
     state.paneVisible = visible;
 
     if (!visible) {
-      if (state.attached && !state.hideDetachTimer) {
+      const hasLiveUiSessions = state.attached || state.targets.some((t) => t.pinned);
+      if (hasLiveUiSessions && !state.hideDetachTimer) {
         state.hideDetachTimer = setTimeout(() => {
           state.hideDetachTimer = null;
-          if (!state.paneVisible && state.attached) {
+          if (!state.paneVisible && (state.attached || state.targets.some((t) => t.pinned))) {
             detachCurrentTarget({ fromAutoHide: true });
           }
         }, 3000);
@@ -1430,6 +1952,19 @@
   document.addEventListener('visibilitychange', updatePaneVisibility);
   if (typeof ResizeObserver === 'function') {
     new ResizeObserver(updatePaneVisibility).observe(document.documentElement);
+  }
+
+  if (typeof window !== 'undefined' && typeof window.__testHooks === 'function') {
+    window.__testHooks({
+      createTwoClickControl,
+      disarmAllTwoClick,
+      state,
+      enqueueLines,
+      flushPendingLines,
+      renderFullViewport,
+      applyAttachedSnapshot,
+      compileQuery,
+    });
   }
 
   // Start initial discovery & periodic active-broker sync (only when visible)

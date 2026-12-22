@@ -56,16 +56,9 @@ python -c "import socket; s = socket.create_connection(('192.168.1.50', 3030), t
 
 ---
 
-## 4. Why Vanilla `esptool` & `pyserial` Fail Against `hub4com`
+## 4. Client-Side RFC 2217 Compatibility (`pio_hub4com_rfc2217.py`)
 
-Connecting unpatched `pyserial` / PlatformIO `esptool.py` to `com2tcp-rfc2217.bat` runs into four protocol and timing bugs that `pio_hub4com_rfc2217.py` and `serial_monitor.py` solve on the client side:
-
-| Issue with Vanilla `pyserial` / `esptool` | Symptom on ESP8266 | Client-Side Fix in `pio_hub4com_rfc2217.py` |
-| :--- | :--- | :--- |
-| **1. Missing `?ign_set_control` URL flag** | Stalls waiting for `SET-CONTROL` ACKs omitted by `hub4com` | Uses `rfc2217://<host>:<port>?ign_set_control` everywhere (auto-appended by the UI) |
-| **2. Unnegotiated Telnet `TRANSMIT-BINARY` (Option 0)** | `hub4com`'s Telnet filter stays in 7-bit NVT ASCII mode and mutates `0x0D` bytes inside SLIP packets (`Invalid head of packet (0x72)` right after stub upload) | Actively negotiates bidirectional `BINARY` mode on RFC2217 `open()` |
-| **3. Redundant `_reconfigure_port()` on timeout edits** | `esptool.py` reassigns `port.timeout` twice per SLIP command, causing `pyserial` to re-send 5 RFC2217 control packets + `150ms` sleeps every time (~39.4s vs ~11.6s for 512 KB) | Caches `(baud, bytesize, parity, stopbits, rtscts, xonxoff)` and skips network round-trips when only client read `timeout` changes |
-| **4. Split TCP packets during NodeMCU `DTR`/`RTS` auto-reset** | Network RTT between `DTR=1` and `RTS=0` asserts both lines simultaneously, turning off both NPN transistors so `RST` releases HIGH while `GPIO0` is HIGH — booting normal flash `(3,6)` instead of UART bootloader `(1,7)` | Fuses `SET_CONTROL_DTR_ON` + `SET_CONTROL_RTS_OFF` into a single `sendall()` TCP segment |
+Stock `pyserial` and PlatformIO `esptool.py` hit four protocol and timing issues against `com2tcp-rfc2217.bat` (`?ign_set_control`, Telnet `TRANSMIT-BINARY` negotiation, redundant `_reconfigure_port()` round-trips on `timeout` changes, and split NodeMCU `DTR`/`RTS` reset packets). `tools/pio_hub4com_rfc2217.py` and `tools/serial_monitor.py` handle all four transparently on the Antigravity client side — see [**`ARCHITECTURE.md`**](ARCHITECTURE.md) for the full technical breakdown.
 
 ---
 
