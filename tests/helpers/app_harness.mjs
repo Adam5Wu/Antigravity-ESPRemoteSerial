@@ -1,10 +1,4 @@
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const DEFAULT_APP_JS_PATH = join(__dirname, '..', '..', 'sidecars', 'monitor', 'app.js');
+import { initMonitorApp } from '../../sidecars/monitor/app.js';
 
 export const DEFAULT_APP_ELEMENT_IDS = [
   'header-badge',
@@ -271,7 +265,6 @@ export function createAppSandbox(options = {}) {
     autoHideDelayMs = null,
     initialLocalStorage = {},
     extraElementIds = [],
-    appJsPath = DEFAULT_APP_JS_PATH,
   } = options;
 
   const elements = new Map();
@@ -373,6 +366,7 @@ export function createAppSandbox(options = {}) {
     },
     clearTimeout,
     setInterval: () => 0,
+    clearInterval: () => {},
     URLSearchParams,
     AbortController,
     Headers,
@@ -393,12 +387,18 @@ export function createAppSandbox(options = {}) {
     console,
   };
 
-  function runApp(customCode = null) {
-    const code = customCode ?? readFileSync(appJsPath, 'utf-8');
-    vm.runInNewContext(code, sandbox, { filename: 'app.js' });
+  let appHandle = null;
+
+  function runApp() {
+    appHandle = initMonitorApp(sandbox);
+    return appHandle;
   }
 
   function cleanup() {
+    if (appHandle?.cleanup) {
+      appHandle.cleanup();
+      appHandle = null;
+    }
     for (const t of timers) {
       clearTimeout(t);
     }

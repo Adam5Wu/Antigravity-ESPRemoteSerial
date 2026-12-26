@@ -1,5 +1,4 @@
 import argparse
-from contextlib import redirect_stderr, redirect_stdout
 import http.server
 import io
 import json
@@ -12,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout, suppress
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -23,7 +23,8 @@ if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
 import serial_monitor as sm  # noqa: E402
-from _serial_monitor import cli, daemon as daemon_mod, ipc, paths, ramdisk, win32_proc  # noqa: E402
+from _serial_monitor import cli, ipc, paths, ramdisk, win32_proc  # noqa: E402
+from _serial_monitor import daemon as daemon_mod  # noqa: E402
 
 
 class MockTcpSerialServer:
@@ -86,7 +87,7 @@ class MockTcpSerialServer:
                             conn.sendall(ack)
                     else:
                         del buf[:2]
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 break
@@ -96,7 +97,7 @@ class MockTcpSerialServer:
         while not self._stop.is_set():
             try:
                 conn, _ = self.sock.accept()
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 break
@@ -145,7 +146,7 @@ class MockNotifyHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-class SerialMonitorTestSuite(unittest.TestCase):
+class _SerialMonitorTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_root = tempfile.mkdtemp(prefix="smon_test_")
         self.app_data = os.path.join(self.tmp_root, "app_data")
@@ -158,11 +159,9 @@ class SerialMonitorTestSuite(unittest.TestCase):
     def tearDown(self) -> None:
         for p in self._procs:
             if p.poll() is None:
-                try:
+                with suppress(Exception):
                     p.terminate()
                     p.wait(timeout=3)
-                except Exception:
-                    pass
         os.environ.clear()
         os.environ.update(self.orig_env)
         shutil.rmtree(self.tmp_root, ignore_errors=True)
@@ -189,10 +188,10 @@ class SerialMonitorTestSuite(unittest.TestCase):
             json.dump(cfg, fh)
         return cfg_path
 
-    def _write_crb_runtime(self, port: int, token: str = "secret-tok-123") -> str:
+    def _write_crb_runtime(self, port: int, auth_val: str = "") -> str:
         rt_path = os.path.join(self._crb_data_dir(), "runtime.json")
         with open(rt_path, "w", encoding="utf-8") as fh:
-            json.dump({"port": port, "token": token}, fh)
+            json.dump({"port": port, "token": auth_val or "secret-tok-123"}, fh)
         return rt_path
 
     @staticmethod
@@ -283,7 +282,7 @@ while True:
         if ram_lock:
             args.append(ram_lock)
         with open(err_path, "w", encoding="utf-8") as err_fh:
-            proc = subprocess.Popen(
+            proc = subprocess.Popen(  # noqa: S603
                 args,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -294,19 +293,17 @@ while True:
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             if os.path.isfile(state_path):
-                try:
-                    with open(state_path, "r", encoding="utf-8") as fh:
+                with suppress(Exception):
+                    with open(state_path, encoding="utf-8") as fh:
                         data = json.load(fh)
                     if data.get("ctrl_port"):
                         return proc, data
-                except Exception:
-                    pass
             if proc.poll() is not None:
                 break
             time.sleep(0.05)
         err_txt = ""
         try:
-            with open(err_path, "r", encoding="utf-8") as fh:
+            with open(err_path, encoding="utf-8") as fh:
                 err_txt = fh.read()
         except OSError:
             pass
@@ -334,6 +331,9 @@ while True:
     # 0. Phase 2 Architecture & Facade Contracts
     # ------------------------------------------------------------------
 
+
+class SerialMonitorCoreTests(_SerialMonitorTestBase):
+
     def test_facade_exports_sys_path_and_pio_scons_hook(self) -> None:
         self.assertTrue(hasattr(sm, "UploadPortLease"))
         self.assertTrue(hasattr(sm, "main"))
@@ -350,7 +350,7 @@ while True:
         self.assertTrue(rf.endswith(".txt"))
 
         # Check pio_hub4com_rfc2217.py replaced eval("env") with globals()["env"]
-        with open(PIO_HELPER_PATH, "r", encoding="utf-8") as fh:
+        with open(PIO_HELPER_PATH, encoding="utf-8") as fh:
             pio_src = fh.read()
         self.assertNotIn('eval("env")', pio_src)
         self.assertIn('Import("env")', pio_src)
@@ -374,7 +374,7 @@ while True:
             "'has_daemon': '_serial_monitor.daemon' in sys.modules"
             "}))"
         )
-        res = subprocess.run(
+        res = subprocess.run(  # noqa: S603
             [sys.executable, "-B", "-c", probe_code, TOOLS_DIR],
             env=self._sub_env(),
             capture_output=True,
@@ -389,7 +389,7 @@ while True:
         self.assertTrue(payload["out"]["startFileTimeUtc"].isdigit())
 
         # Subprocess CLI invocation via facade script for valid and invalid PIDs
-        cli_ok = subprocess.run(
+        cli_ok = subprocess.run(  # noqa: S603
             [sys.executable, "-B", SERIAL_MONITOR_PATH, "_probe-pid", str(os.getpid())],
             env=self._sub_env(),
             capture_output=True,
@@ -400,7 +400,7 @@ while True:
         self.assertEqual(parsed_ok, {"ok": True, "startFileTimeUtc": win32_proc.get_process_start_filetime_utc(os.getpid())})
 
         for bad_pid in ("0", "-10", "notanint", "true", "1.5"):
-            cli_bad = subprocess.run(
+            cli_bad = subprocess.run(  # noqa: S603
                 [sys.executable, "-B", SERIAL_MONITOR_PATH, "_probe-pid", bad_pid],
                 env=self._sub_env(),
                 capture_output=True,
@@ -483,7 +483,7 @@ while True:
             "import sys; sys.path.insert(0, sys.argv[1]); from _serial_monitor import paths; "
             "print(paths.resolve_data_dir()); print(paths.resolve_runtime_dir())"
         )
-        res = subprocess.run(
+        res = subprocess.run(  # noqa: S603
             [sys.executable, "-B", "-c", code, TOOLS_DIR],
             env=env,
             capture_output=True,
@@ -496,6 +496,23 @@ while True:
         self.assertEqual(os.path.normcase(lines[1]), os.path.normcase(os.path.join(expected_data, "runtime")))
         self.assertFalse(os.path.exists(other_dir))
 
+        # Own sidecar ANTIGRAVITY_EXECUTABLE_DATA_DIR (when ANTIGRAVITY_APP_DATA_DIR is unset)
+        # must resolve identically to paths.mjs while still ignoring foreign dirs above.
+        own_app_root = os.path.join(self.tmp_root, "own_app_data")
+        own_exec_data = os.path.join(own_app_root, "sidecar_data", "serial-monitor", "monitor", "data")
+        own_env = self._sub_env(ANTIGRAVITY_EXECUTABLE_DATA_DIR=own_exec_data)
+        own_env.pop("ANTIGRAVITY_APP_DATA_DIR", None)
+        own_res = subprocess.run(  # noqa: S603
+            [sys.executable, "-B", "-c", code, TOOLS_DIR],
+            env=own_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        own_lines = [ln.strip() for ln in own_res.stdout.strip().splitlines()]
+        self.assertEqual(os.path.normcase(own_lines[0]), os.path.normcase(own_exec_data))
+        self.assertEqual(os.path.normcase(own_lines[1]), os.path.normcase(os.path.join(own_exec_data, "runtime")))
+
     def test_redirected_temp_split_brain_regression(self) -> None:
         srv = MockTcpSerialServer()
         temp_a = os.path.join(self.tmp_root, "tempA")
@@ -504,7 +521,7 @@ while True:
         os.makedirs(temp_b, exist_ok=True)
         try:
             env_a = self._sub_env(TEMP=temp_a, TMP=temp_a)
-            ensure_res = subprocess.run(
+            ensure_res = subprocess.run(  # noqa: S603
                 [sys.executable, "-B", SERIAL_MONITOR_PATH, "ensure", "--port", srv.port_url, "--idle-timeout", "30"],
                 env=env_a,
                 capture_output=True,
@@ -516,7 +533,7 @@ while True:
             self.assertTrue(mon_a.get("startFileTimeUtc", "").isdigit())
 
             for subcmd, extra_flag in (("watch", "--log"), ("watch", "--mirror-log"), ("ensure", "--log")):
-                bad = subprocess.run(
+                bad = subprocess.run(  # noqa: S603
                     [sys.executable, "-B", SERIAL_MONITOR_PATH, subcmd, "--port", srv.port_url, extra_flag, os.path.join(self.tmp_root, "x.log")],
                     env=env_a,
                     capture_output=True,
@@ -525,7 +542,7 @@ while True:
                 self.assertNotEqual(bad.returncode, 0, f"{subcmd} {extra_flag} should be rejected")
 
             env_b = self._sub_env(TEMP=temp_b, TMP=temp_b)
-            status_res = subprocess.run(
+            status_res = subprocess.run(  # noqa: S603
                 [sys.executable, "-B", SERIAL_MONITOR_PATH, "status", "--port", srv.port_url],
                 env=env_b,
                 capture_output=True,
@@ -545,7 +562,7 @@ while True:
                 "lease.release(reset=False); "
                 "print(json.dumps(out))"
             )
-            lease_res = subprocess.run(
+            lease_res = subprocess.run(  # noqa: S603
                 [sys.executable, "-B", "-c", lease_code, TOOLS_DIR, srv.port_url],
                 env=env_b,
                 capture_output=True,
@@ -557,7 +574,7 @@ while True:
             expected_lock = paths.upload_lock_file_for_key(paths.canonical_target_key(srv.port_url))
             self.assertEqual(os.path.normcase(lease_info["lock_path"]), os.path.normcase(expected_lock))
         finally:
-            subprocess.run(
+            subprocess.run(  # noqa: S603
                 [sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url],
                 env=self._sub_env(),
                 capture_output=True,
@@ -646,7 +663,7 @@ while True:
         fake_esptool_py = self._make_fake_esptool("fake_esptool", sentinel)
 
         env = self._sub_env(ORIG_ESPTOOL_PATH=fake_esptool_py)
-        res = subprocess.run(
+        res = subprocess.run(  # noqa: S603
             [sys.executable, "-B", PIO_HELPER_PATH, "--chip", "esp8266", "--port", port_url, "flash_id"],
             env=env,
             capture_output=True,
@@ -661,7 +678,7 @@ while True:
         ulock.acquire()
         ulock.release()
 
-        stop_res = subprocess.run(
+        stop_res = subprocess.run(  # noqa: S603
             [sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", port_url],
             env=self._sub_env(),
             capture_output=True,
@@ -683,7 +700,7 @@ while True:
         fake_esptool_py = self._make_fake_esptool("fake_esptool_2", sentinel)
 
         env = self._sub_env(ORIG_ESPTOOL_PATH=fake_esptool_py)
-        res = subprocess.run(
+        res = subprocess.run(  # noqa: S603
             [sys.executable, "-B", PIO_HELPER_PATH, "--chip", "esp8266", "--port", port_url, "flash_id"],
             env=env,
             capture_output=True,
@@ -693,7 +710,7 @@ while True:
         self.assertEqual(res.returncode, 2, msg=res.stderr)
         self.assertIn("busy connecting", res.stderr)
         self.assertFalse(os.path.exists(sentinel))
-        subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", port_url], env=self._sub_env())
+        subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", port_url], env=self._sub_env())  # noqa: S603
         proc.wait(timeout=3)
 
         broken_dir = os.path.join(self.tmp_root, "broken_tools")
@@ -701,7 +718,7 @@ while True:
         shutil.copy2(PIO_HELPER_PATH, os.path.join(broken_dir, "pio_hub4com_rfc2217.py"))
         with open(os.path.join(broken_dir, "serial_monitor.py"), "w", encoding="utf-8") as fh:
             fh.write("raise RuntimeError('corrupted serial_monitor')\n")
-        res2 = subprocess.run(
+        res2 = subprocess.run(  # noqa: S603
             [sys.executable, "-B", os.path.join(broken_dir, "pio_hub4com_rfc2217.py"), "--port", port_url, "flash_id"],
             env=env,
             capture_output=True,
@@ -723,7 +740,7 @@ while True:
         log_path = os.path.join(self.tmp_root, "mid_upload.log")
         proc = None
         try:
-            proc = subprocess.Popen(
+            proc = subprocess.Popen(  # noqa: S603
                 [
                     sys.executable,
                     "-B",
@@ -760,7 +777,7 @@ while True:
             self.assertGreaterEqual(srv.connect_count, 1)
         finally:
             lock.release()
-            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=self._sub_env())
+            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=self._sub_env())  # noqa: S603
             if proc is not None:
                 proc.wait(timeout=3)
             srv.close()
@@ -789,6 +806,9 @@ while True:
     # 5. RAMDisk Discovery Matrix, Lock Lifecycle, TOCTOU Rollback, Failover
     # ------------------------------------------------------------------
 
+
+class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
+
     def test_resolve_ramdisk_plugin_root_matrix(self) -> None:
         fake_drive = os.path.join(self.tmp_root, "fake_r_drive")
         os.makedirs(fake_drive, exist_ok=True)
@@ -807,7 +827,26 @@ while True:
         self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
         self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: os.path.join(self.tmp_root, "nonexistent")))
 
-        for bad_sub in ["bad space", "../escape", "sub<1>", "CON", "com1", "a:b", "bad."]:
+        for bad_sub in [
+            "bad space",
+            "../escape",
+            "sub<1>",
+            "CON",
+            "com1",
+            "a:b",
+            "bad.",
+            "builds",
+            "cache",
+            "temp",
+            "plugins",
+            "BUILDS/sub",
+            ".",
+            "..",
+            "...",
+            "/leading",
+            "trailing/",
+            "double//slash",
+        ]:
             self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": bad_sub}})
             self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive), f"Should reject {bad_sub!r}")
 
@@ -817,6 +856,32 @@ while True:
         self.assertEqual(resolved, expected)
         self.assertTrue(os.path.isdir(os.path.join(expected, "logs")))
         self.assertTrue(os.path.isdir(os.path.join(expected, ".locks")))
+
+        # CACHED_RAM_BUILD_DATA_DIR override honors redirected CRB config while
+        # ANTIGRAVITY_EXECUTABLE_DATA_DIR NEVER redirects CRB discovery.
+        crb_override = os.path.join(self.tmp_root, "crb_override_data")
+        os.makedirs(crb_override, exist_ok=True)
+        with open(os.path.join(crb_override, "config.json"), "w", encoding="utf-8") as fh:
+            json.dump({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": "override_sub"}}, fh)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CACHED_RAM_BUILD_DATA_DIR": crb_override,
+                "ANTIGRAVITY_EXECUTABLE_DATA_DIR": os.path.join(self.tmp_root, "ignored_exec_dir"),
+            },
+        ):
+            overridden = ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive)
+        self.assertEqual(overridden, os.path.join(fake_drive, "override_sub", "plugins", "serial-monitor"))
+
+        # Without CRB present, standalone disk log path still resolves cleanly.
+        empty_crb = os.path.join(self.tmp_root, "absent_crb_data")
+        with mock.patch.dict(os.environ, {"CACHED_RAM_BUILD_DATA_DIR": empty_crb}):
+            self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
+            self.assertTrue(
+                paths.default_log_file_for_key("sample-key").endswith(
+                    os.path.join("logs", paths.log_filename_for_key("sample-key"))
+                )
+            )
 
     def test_ramdisk_lock_lifecycle_and_proxy_free_ipc_notify(self) -> None:
         srv = MockTcpSerialServer()
@@ -846,7 +911,7 @@ while True:
                 "sys.exit(SerialBrokerDaemon(sys.argv[2], 74880, sys.argv[3], idle_timeout=30.0, "
                 "log_storage='ramdisk', ram_plugin_root=sys.argv[4], drive_root_fn=lambda _: sys.argv[5]).run())"
             )
-            proc = subprocess.Popen(
+            proc = subprocess.Popen(  # noqa: S603
                 [sys.executable, "-B", "-c", broker_code, TOOLS_DIR, srv.port_url, ram_log, ram_plugin_root, ram_drive],
                 env=env,
                 stdout=subprocess.DEVNULL,
@@ -864,7 +929,7 @@ while True:
             expected_ft = win32_proc.get_process_start_filetime_utc(mon["pid"])
             lock_files = os.listdir(locks_dir)
             self.assertEqual(lock_files, [f"{mon['pid']}-{expected_ft}.json"])
-            with open(os.path.join(locks_dir, lock_files[0]), "r", encoding="utf-8") as fh:
+            with open(os.path.join(locks_dir, lock_files[0]), encoding="utf-8") as fh:
                 lock_obj = json.load(fh)
             self.assertEqual(lock_obj["pid"], mon["pid"])
             self.assertEqual(lock_obj["startFileTimeUtc"], expected_ft)
@@ -885,7 +950,7 @@ while True:
             self.assertEqual(http_srv.recorded[0]["auth"], "Bearer secret-tok-123")
             self.assertEqual(http_srv.recorded[0]["body"], {"event": "plugin-lock-change", "plugin": "serial-monitor"})
 
-            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=env, check=True, capture_output=True)
+            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=env, check=True, capture_output=True)  # noqa: S603
             proc.wait(timeout=3)
             self.assertEqual(os.listdir(locks_dir), [])
             self.assertGreaterEqual(len(http_srv.recorded), 2)
@@ -907,7 +972,7 @@ while True:
 
         proc = None
         try:
-            proc = subprocess.Popen(
+            proc = subprocess.Popen(  # noqa: S603
                 [
                     sys.executable,
                     "-B",
@@ -937,7 +1002,7 @@ while True:
             self.assertEqual(os.listdir(os.path.join(ram_plugin_root, ".locks")), [])
             self.assertTrue(os.path.isfile(mon["log_file"]))
         finally:
-            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=self._sub_env(), capture_output=True)
+            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=self._sub_env(), capture_output=True)  # noqa: S603
             if proc is not None:
                 proc.wait(timeout=3)
             srv.close()
@@ -985,7 +1050,7 @@ while True:
             self.assertIsNone(daemon._ram_lock_file)
             self.assertEqual(os.listdir(os.path.join(ram_plugin_root, ".locks")), [])
 
-            with open(daemon.state_file, "r", encoding="utf-8") as fh:
+            with open(daemon.state_file, encoding="utf-8") as fh:
                 state_disk = json.load(fh)
             self.assertEqual(state_disk["log_storage"], "disk")
             self.assertEqual(state_disk["log_file"], daemon.log_file)
@@ -1021,10 +1086,8 @@ while True:
             self.assertEqual(rb["offset"], 0)
             self.assertIn("POST_ROTATE_BOOT_OK", rb["captured"])
         finally:
-            try:
+            with suppress(Exception):
                 ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "stop"}, timeout=2.0)
-            except Exception:
-                pass
             t.join(timeout=3.0)
             srv.close()
 
@@ -1385,7 +1448,7 @@ while True:
             self.assertTrue(allowed["unresponsive"])
 
             t0 = time.monotonic()
-            watch_res = subprocess.run(
+            watch_res = subprocess.run(  # noqa: S603
                 [sys.executable, "-B", SERIAL_MONITOR_PATH, "watch", "--port", port_url],
                 env=self._sub_env(),
                 capture_output=True,
@@ -1396,7 +1459,7 @@ while True:
             self.assertIn("unresponsive", watch_res.stderr.lower())
             self.assertLess(time.monotonic() - t0, 4.0)
 
-            ensure_res = subprocess.run(
+            ensure_res = subprocess.run(  # noqa: S603
                 [sys.executable, "-B", SERIAL_MONITOR_PATH, "ensure", "--port", port_url],
                 env=self._sub_env(),
                 capture_output=True,
@@ -1417,7 +1480,7 @@ while True:
             self.assertEqual(rc_tail, 0)
             self.assertEqual(buf.getvalue(), "tail-line-2\n")
         finally:
-            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", port_url], env=self._sub_env(), capture_output=True)
+            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", port_url], env=self._sub_env(), capture_output=True)  # noqa: S603
             proc.wait(timeout=3)
 
     def test_tmp_cleanup_on_write_error(self) -> None:
@@ -1519,14 +1582,14 @@ while True:
             states_seen = [ev["state"] for ev in state_events]
             self.assertIn("paused", states_seen)
             self.assertTrue(any(ev["log_storage"] == "disk" for ev in state_events))
-            for prev_ev, cur_ev in zip(state_events, state_events[1:]):
+            for prev_ev, cur_ev in zip(state_events, state_events[1:], strict=False):
                 self.assertNotEqual(prev_ev, cur_ev)
 
             plain_buf = self._read_socket_until(sub_plain, "AFTER_FAILOVER_LINE")
             self.assertNotIn(paths.BROKER_REPLAY_END_SENTINEL, plain_buf)
             self.assertNotIn(paths.BROKER_STATE_PREFIX, plain_buf)
 
-            with open(daemon.log_file, "r", encoding="utf-8") as fh:
+            with open(daemon.log_file, encoding="utf-8") as fh:
                 disk_txt = fh.read()
             self.assertNotIn(paths.BROKER_REPLAY_END_SENTINEL, disk_txt)
             self.assertNotIn(paths.BROKER_STATE_PREFIX, disk_txt)
@@ -1536,10 +1599,8 @@ while True:
                 sub_plain.close()
             if sub_struct is not None:
                 sub_struct.close()
-            try:
+            with suppress(Exception):
                 ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "stop"}, timeout=2.0)
-            except Exception:
-                pass
             t.join(timeout=3.0)
             srv.close()
 

@@ -5,8 +5,9 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getAntigravityAppDataDir, resolveOwnSidecarDataDir } from '../../shared/js/dataDir.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const BUNDLED_SCRIPT_PATH = join(__dirname, '..', '..', 'tools', 'serial_monitor.py');
@@ -79,15 +80,11 @@ export function discoverPythonExecutable() {
 }
 
 export function resolveAppDataDir() {
-  const appDir = (process.env.ANTIGRAVITY_APP_DATA_DIR || '').trim();
-  if (appDir) return resolve(appDir);
-  return join(homedir(), '.gemini', 'antigravity');
+  return getAntigravityAppDataDir();
 }
 
 export function resolveDataDir() {
-  const execDir = (process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || '').trim();
-  if (execDir) return resolve(execDir);
-  return join(resolveAppDataDir(), 'sidecar_data', 'serial-monitor', 'monitor', 'data');
+  return resolveOwnSidecarDataDir({ pluginId: 'serial-monitor', sidecarName: 'monitor' });
 }
 
 export function buildCliChildEnv() {

@@ -95,6 +95,8 @@ def _run_esptool_with_rfc2217_fixes() -> None:
 
     sys.path.insert(0, os.path.dirname(esptool_path))
 
+    import esptool
+    import esptool.reset
     import serial.rfc2217 as r2217
     from serial.rfc2217 import (
         BINARY,
@@ -113,8 +115,6 @@ def _run_esptool_with_rfc2217_fixes() -> None:
         SET_CONTROL_USE_SW_FLOW_CONTROL,
         Timeout,
     )
-    import esptool
-    import esptool.reset
 
     # Fix 1: Negotiate Telnet TRANSMIT-BINARY (option 0) in both directions on RFC2217 open()
     #        and shorten reader socket timeout so close() wakes promptly on Windows.

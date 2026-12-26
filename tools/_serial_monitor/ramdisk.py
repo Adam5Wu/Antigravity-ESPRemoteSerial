@@ -7,56 +7,42 @@ import json
 import os
 import re
 import threading
+from contextlib import suppress
 
 from .paths import (
     default_log_file_for_key,
+    ensure_shared_py_on_path,
     log_filename_for_key,
     normalize_start_ft,
-    resolve_app_data_dir,
-    resolve_disk_log_dir,
 )
-from .win32_proc import _parse_valid_pid, is_verified_process_alive
+
+ensure_shared_py_on_path()
+
+from antigravity_common.data_dir import (  # noqa: E402
+    resolve_crb_data_dir,
+    validate_root_subfolder,
+)
+
+from .win32_proc import _parse_valid_pid, is_verified_process_alive  # noqa: E402
 
 RAM_LOCK_PATH_RE = re.compile(
     r"[\\/]plugins[\\/]serial-monitor[\\/]\.locks[\\/](\d+)-(\d+)\.json$",
     re.IGNORECASE,
 )
 
-_WIN_RESERVED_NAMES = {
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-}
+
+def _default_drive_root(letter: str) -> str:
+    return f"{letter.upper()}:\\"
 
 
 def _parse_valid_root_subfolder(raw_sub: object) -> list[str] | None:
-    if raw_sub is None or raw_sub == "":
-        return []
-    if not isinstance(raw_sub, str):
+    if raw_sub is not None and not isinstance(raw_sub, str):
         return None
-    norm = raw_sub.replace("/", "\\")
-    segments: list[str] = []
-    for seg in norm.split("\\"):
-        if seg == "":
-            continue
-        if seg in (".", ".."):
-            return None
-        if any(ch.isspace() for ch in seg):
-            return None
-        if any(ord(ch) < 32 for ch in seg):
-            return None
-        if any(ch in '<>:"|?*' for ch in seg):
-            return None
-        if seg.endswith("."):
-            return None
-        base = seg.split(".", 1)[0].upper()
-        if base in _WIN_RESERVED_NAMES:
-            return None
-        segments.append(seg)
-    return segments
+    try:
+        normalized = validate_root_subfolder(raw_sub)
+    except ValueError:
+        return None
+    return normalized.split("\\") if normalized else []
 
 
 def _extract_valid_crb_plugin_root_parts(cfg: object) -> tuple[str, list[str]] | None:
@@ -88,19 +74,12 @@ def _extract_valid_crb_plugin_root_parts(cfg: object) -> tuple[str, list[str]] |
 
 def _load_valid_crb_plugin_root(drive_root_fn=None) -> str | None:
     if drive_root_fn is None:
-        drive_root_fn = lambda letter: f"{letter.upper()}:\\"
-    crb_config = os.path.join(
-        resolve_app_data_dir(),
-        "sidecar_data",
-        "cached-ram-build",
-        "manager",
-        "data",
-        "config.json",
-    )
+        drive_root_fn = _default_drive_root
+    crb_config = str(resolve_crb_data_dir() / "config.json")
     if not os.path.isfile(crb_config):
         return None
     try:
-        with open(crb_config, "r", encoding="utf-8-sig") as fh:
+        with open(crb_config, encoding="utf-8-sig") as fh:
             cfg = json.load(fh)
     except Exception:
         return None
@@ -162,7 +141,7 @@ def remove_ram_lock_if_owned(lock_path: str | None, expected_pid: object, expect
     exp_ft = normalize_start_ft(expected_start_ft)
 
     try:
-        with open(lock_path, "r", encoding="utf-8-sig") as fh:
+        with open(lock_path, encoding="utf-8-sig") as fh:
             cur = json.load(fh)
     except FileNotFoundError:
         return False
@@ -201,8 +180,8 @@ def sweep_dead_ram_locks(locks_dir: str) -> None:
         fpath = os.path.join(locks_dir, fname)
         pid: int | None = None
         start_ft: str | None = None
-        try:
-            with open(fpath, "r", encoding="utf-8-sig") as fh:
+        with suppress(Exception):
+            with open(fpath, encoding="utf-8-sig") as fh:
                 obj = json.load(fh)
             if isinstance(obj, dict):
                 raw_pid = _parse_valid_pid(obj.get("pid"))
@@ -211,8 +190,6 @@ def sweep_dead_ram_locks(locks_dir: str) -> None:
                     pid = raw_pid
                 if isinstance(raw_ft, str) and re.fullmatch(r"[0-9]+", raw_ft):
                     start_ft = raw_ft
-        except Exception:
-            pass
         if pid is None or start_ft is None:
             m = re.fullmatch(r"([0-9]+)-([0-9]+)\.json", fname)
             if m:
@@ -223,27 +200,18 @@ def sweep_dead_ram_locks(locks_dir: str) -> None:
         if pid is None or start_ft is None:
             continue
         if not is_verified_process_alive(pid, start_ft):
-            try:
+            with suppress(OSError):
                 os.remove(fpath)
-            except OSError:
-                pass
 
 
 def notify_cached_ram_build(async_fire: bool = True) -> None:
-    runtime_path = os.path.join(
-        resolve_app_data_dir(),
-        "sidecar_data",
-        "cached-ram-build",
-        "manager",
-        "data",
-        "runtime.json",
-    )
+    runtime_path = str(resolve_crb_data_dir() / "runtime.json")
 
     def _send() -> None:
-        try:
+        with suppress(Exception):
             if not os.path.isfile(runtime_path):
                 return
-            with open(runtime_path, "r", encoding="utf-8-sig") as fh:
+            with open(runtime_path, encoding="utf-8-sig") as fh:
                 rt = json.load(fh)
             port = int(rt.get("port", 0))
             token = str(rt.get("token") or "").strip()
@@ -265,8 +233,6 @@ def notify_cached_ram_build(async_fire: bool = True) -> None:
                 resp.read()
             finally:
                 conn.close()
-        except Exception:
-            pass
 
     if async_fire:
         threading.Thread(target=_send, daemon=True).start()

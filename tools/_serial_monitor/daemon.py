@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections import deque
 import datetime as dt
 import json
 import os
 import socket
 import threading
 import time
+from collections import deque
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from .ipc import (
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
     import serial
 
 
-def open_serial_passive(port_url: str, baud: int) -> "serial.SerialBase":
+def open_serial_passive(port_url: str, baud: int) -> serial.SerialBase:
     """Open serial/RFC2217 port passively without pulsing DTR/RTS, with TCP keepalive + fast close wakeup."""
     import serial
     import serial.rfc2217 as r2217
@@ -398,10 +399,8 @@ class SerialBrokerDaemon:
 
     def _close_serial_locked(self) -> None:
         if self._ser is not None:
-            try:
+            with suppress(Exception):
                 self._ser.close()
-            except Exception:
-                pass
             self._ser = None
 
     def _write_state_file(self) -> None:
@@ -480,15 +479,11 @@ class SerialBrokerDaemon:
             resp = self._dispatch_short_cmd(req)
             conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
         except Exception as exc:
-            try:
+            with suppress(Exception):
                 conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
-            except Exception:
-                pass
         finally:
-            try:
+            with suppress(Exception):
                 conn.close()
-            except Exception:
-                pass
 
     def _handle_subscribe(self, conn: socket.socket, req: dict) -> None:
         """Keep `conn` open as a live streaming watcher until client disconnects or broker stops."""
@@ -524,14 +519,12 @@ class SerialBrokerDaemon:
             return
 
         if tail_lines > 0 and os.path.isfile(cur_log_file):
-            try:
-                with open(cur_log_file, "r", encoding="utf-8", errors="replace") as fh:
+            with suppress(Exception):
+                with open(cur_log_file, encoding="utf-8", errors="replace") as fh:
                     recent = deque(fh, maxlen=tail_lines)
                 for ln in recent:
                     if not sub.send_line(ln):
                         return
-            except Exception:
-                pass
 
         if sub.structured_events:
             if not sub.send_line(f"{BROKER_REPLAY_END_SENTINEL}\n"):
@@ -620,13 +613,12 @@ class SerialBrokerDaemon:
         released_cleanly = False
         conn.settimeout(timeout)
         try:
-            rel = read_json_line(conn)
-            if rel and rel.get("cmd") == "release_port":
-                released_cleanly = True
-                do_reset = bool(rel.get("reset", False))
-                conn.sendall((json.dumps({"ok": True}) + "\n").encode("utf-8"))
-        except Exception:
-            pass
+            with suppress(Exception):
+                rel = read_json_line(conn)
+                if rel and rel.get("cmd") == "release_port":
+                    released_cleanly = True
+                    do_reset = bool(rel.get("reset", False))
+                    conn.sendall((json.dumps({"ok": True}) + "\n").encode("utf-8"))
         finally:
             with self._lock:
                 self._lease_holder = None
@@ -762,7 +754,7 @@ class SerialBrokerDaemon:
                 if os.path.isfile(cur_log):
                     if os.path.getsize(cur_log) < start_offset:
                         start_offset = 0
-                    with open(cur_log, "r", encoding="utf-8", errors="replace") as fh:
+                    with open(cur_log, encoding="utf-8", errors="replace") as fh:
                         fh.seek(start_offset)
                         captured = fh.read()
             except OSError:
@@ -780,10 +772,8 @@ class SerialBrokerDaemon:
         self._stop_evt.set()
         self._wake_evt.set()
         if self._ctrl_sock is not None:
-            try:
+            with suppress(Exception):
                 self._ctrl_sock.close()
-            except Exception:
-                pass
         return {"ok": True, "state": "stopping"}
 
     def _dispatch_short_cmd(self, req: dict) -> dict:
@@ -917,17 +907,13 @@ class SerialBrokerDaemon:
         for sub in subs:
             sub.close()
         if self._ctrl_sock is not None:
-            try:
+            with suppress(Exception):
                 self._ctrl_sock.close()
-            except Exception:
-                pass
         self._remove_state_file()
         with self._log_lock:
             if self._log_fh is not None:
-                try:
+                with suppress(Exception):
                     self._log_fh.close()
-                except Exception:
-                    pass
                 self._log_fh = None
         if self._ram_lock_file:
             remove_ram_lock_if_owned(self._ram_lock_file, os.getpid(), self._start_ft or "0")

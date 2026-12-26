@@ -116,6 +116,7 @@ try {
         # Required core files
         foreach ($req in @(
             'plugin.json',
+            'LICENSE',
             'skills\esp-remote-serial\SKILL.md',
             'tools\serial_monitor.py',
             'tools\pio_hub4com_rfc2217.py',
@@ -125,7 +126,12 @@ try {
             'sidecars\monitor\index.html',
             'sidecars\monitor\styles.css',
             'sidecars\monitor\app.js',
-            'sidecars\monitor\sidecar.json'
+            'sidecars\monitor\sidecar.json',
+            'shared\js\sidecarBootstrap.mjs',
+            'shared\js\dataDir.mjs',
+            'shared\ui\twoClickArm.js',
+            'shared\py\antigravity_common\__init__.py',
+            'shared\py\antigravity_common\data_dir.py'
         )) {
             Assert-True ([System.IO.File]::Exists((Join-Path $copyDir $req))) "Missing bundled file '$req'"
         }
@@ -134,8 +140,12 @@ try {
         Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir 'assets\panel-dark.png'))) 'assets\panel-dark.png must be excluded'
         Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir 'assets\panel-light.png'))) 'assets\panel-light.png must be excluded'
 
+        # Zero __pycache__ / *.pyc artifacts may ever be copied
+        $pycItems = @(Get-ChildItem -LiteralPath $copyDir -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq '__pycache__' -or $_.Name -like '*.pyc' })
+        Assert-Equal $pycItems.Count 0 'Copy mode must never ship __pycache__ or *.pyc'
+
         # Optional top-level files mirror source presence
-        foreach ($opt in @('README.md', 'LICENSE', 'CHANGELOG.md')) {
+        foreach ($opt in @('README.md', 'CHANGELOG.md')) {
             $srcHas = [System.IO.File]::Exists((Join-Path $repoRoot $opt))
             $dstHas = [System.IO.File]::Exists((Join-Path $copyDir $opt))
             Assert-Equal $dstHas $srcHas "Optional '$opt' presence mismatch with repo"
@@ -157,9 +167,12 @@ try {
             }
         }
 
-        # sidecars\monitor\*.mjs mirror source
+        # sidecars\monitor\*.mjs and sidecars\monitor\ui\*.js mirror source
         foreach ($mjsf in @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'sidecars\monitor') -Filter '*.mjs' -File)) {
             Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "sidecars\monitor\$($mjsf.Name)"))) "Missing sidecar module '$($mjsf.Name)'"
+        }
+        foreach ($uif in @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'sidecars\monitor\ui') -Filter '*.js' -File)) {
+            Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "sidecars\monitor\ui\$($uif.Name)"))) "Missing sidecar UI module '$($uif.Name)'"
         }
 
         # Verify sidecar.json encoding (UTF-8 without BOM), schema, args, env, and no leftover .tmp
@@ -231,12 +244,13 @@ try {
         Assert-True ($null -eq $sidecarAfter.env.PSObject.Properties['SERIAL_MONITOR_SCRIPT']) 'Switching back to copy mode must omit SERIAL_MONITOR_SCRIPT'
     }
 
-    Assert-Test '4. Stale files, PNGs, and bottom-up empty subdirs (including tools\__pycache__\) are pruned' {
+    Assert-Test '4. Stale files, PNGs, __pycache__/*.pyc, and bottom-up empty subdirs are pruned' {
         $pruneDir = Join-Path $testRoot 'prune_target'
         & $registerScript -PluginRoot $pruneDir | Out-Null
 
-        # Seed stale files, stale PNGs, empty tools\__pycache__\, and nested empty/stale dirs
+        # Seed stale files, stale PNGs, __pycache__/*.pyc, and nested empty/stale dirs
         $emptyPycache = Join-Path $pruneDir 'tools\__pycache__'
+        $pkgPycache = Join-Path $pruneDir 'tools\_serial_monitor\__pycache__'
         $nestedStaleTools = Join-Path $pruneDir 'tools\stale_nested\deeper_empty'
         $staleToolFile = Join-Path $pruneDir 'tools\obsolete.py'
         $stalePngDark = Join-Path $pruneDir 'assets\panel-dark.png'
@@ -245,11 +259,14 @@ try {
         $staleDoc = Join-Path $pruneDir 'docs\OBSOLETE.md'
         $staleSkillFile = Join-Path $pruneDir 'skills\esp-remote-serial\old_note.txt'
         $staleSidecarFile = Join-Path $pruneDir 'sidecars\monitor\broker_client.mjs'
+        $staleUiFile = Join-Path $pruneDir 'sidecars\monitor\ui\dead.js'
         $staleSidecarSub = Join-Path $pruneDir 'sidecars\monitor\old_sub'
 
-        foreach ($d in @($emptyPycache, $nestedStaleTools, $staleAssetsSub, $staleSidecarSub)) {
+        foreach ($d in @($emptyPycache, $pkgPycache, $nestedStaleTools, $staleAssetsSub, $staleSidecarSub)) {
             [System.IO.Directory]::CreateDirectory($d) | Out-Null
         }
+        [System.IO.File]::WriteAllText((Join-Path $emptyPycache 'stale.pyc'), 'pyc', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $pkgPycache 'cli.cpython-313.pyc'), 'pyc', $utf8NoBom)
         [System.IO.File]::WriteAllText($staleToolFile, '# obsolete', $utf8NoBom)
         [System.IO.File]::WriteAllText($stalePngDark, 'png', $utf8NoBom)
         [System.IO.File]::WriteAllText($stalePngLight, 'png', $utf8NoBom)
@@ -258,11 +275,13 @@ try {
         [System.IO.File]::WriteAllText($staleDoc, '# old', $utf8NoBom)
         [System.IO.File]::WriteAllText($staleSkillFile, 'old', $utf8NoBom)
         [System.IO.File]::WriteAllText($staleSidecarFile, '// legacy', $utf8NoBom)
+        [System.IO.File]::WriteAllText($staleUiFile, '// dead ui', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $staleSidecarSub 'dead.mjs'), '// dead', $utf8NoBom)
 
         & $registerScript -PluginRoot $pruneDir | Out-Null
 
-        Assert-True (-not [System.IO.Directory]::Exists($emptyPycache)) 'Empty tools\__pycache__\ must be pruned'
+        Assert-True (-not [System.IO.Directory]::Exists($emptyPycache)) 'tools\__pycache__\ (and *.pyc inside) must be pruned'
+        Assert-True (-not [System.IO.Directory]::Exists($pkgPycache)) 'tools\_serial_monitor\__pycache__\ (and *.pyc inside) must be pruned'
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $pruneDir 'tools\stale_nested'))) 'Nested stale dirs in tools/ must be pruned bottom-up'
         Assert-True (-not [System.IO.File]::Exists($staleToolFile)) 'Stale file in tools/ must be pruned'
         Assert-True (-not [System.IO.File]::Exists($stalePngDark)) 'Stale assets\panel-dark.png must be pruned'
@@ -271,12 +290,13 @@ try {
         Assert-True (-not [System.IO.File]::Exists($staleDoc)) 'Stale doc in docs/ must be pruned'
         Assert-True (-not [System.IO.File]::Exists($staleSkillFile)) 'Stale file in skills/ must be pruned'
         Assert-True (-not [System.IO.File]::Exists($staleSidecarFile)) 'Stale broker_client.mjs in sidecars/monitor/ must be pruned'
+        Assert-True (-not [System.IO.File]::Exists($staleUiFile)) 'Stale ui/dead.js in sidecars/monitor/ui/ must be pruned'
         Assert-True (-not [System.IO.Directory]::Exists($staleSidecarSub)) 'Stale subdir in sidecars/monitor/ must be pruned'
         Assert-True ([System.IO.File]::Exists((Join-Path $pruneDir 'assets\logo.svg'))) 'assets\logo.svg must remain'
         Assert-True ([System.IO.File]::Exists((Join-Path $pruneDir 'tools\serial_monitor.py'))) 'tools\serial_monitor.py must remain'
     }
 
-    Assert-Test '5. Mock source fixture verifies CHANGELOG/LICENSE/docs/_serial_monitor/*.mjs bundling & stale removal' {
+    Assert-Test '5. Mock source fixture verifies CHANGELOG/LICENSE/docs/_serial_monitor/*.mjs/shared bundling & stale removal' {
         $mockSrc = Join-Path $testRoot 'mock_src'
         $mockDest = Join-Path $testRoot 'mock_dest'
         foreach ($d in @(
@@ -284,16 +304,28 @@ try {
             'docs',
             'skills\esp-remote-serial',
             'tools\_serial_monitor',
-            'sidecars\monitor'
+            'sidecars\monitor\ui',
+            'shared\ps',
+            'shared\js',
+            'shared\ui',
+            'shared\py\antigravity_common'
         )) {
             [System.IO.Directory]::CreateDirectory((Join-Path $mockSrc $d)) | Out-Null
         }
 
         Copy-Item -LiteralPath $registerScript -Destination (Join-Path $mockSrc 'Register-Plugin.ps1') -Force
-        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'plugin.json'), '{"name":"serial-monitor","version":"2.0.0"}', $utf8NoBom)
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'shared\ps\SafeDelete.ps1') -Destination (Join-Path $mockSrc 'shared\ps\SafeDelete.ps1') -Force
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'shared\ps\Mirror-PluginFiles.ps1') -Destination (Join-Path $mockSrc 'shared\ps\Mirror-PluginFiles.ps1') -Force
+        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\js\sidecarBootstrap.mjs'), '// boot', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\js\dataDir.mjs'), '// data', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\ui\twoClickArm.js'), '// arm', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\py\antigravity_common\__init__.py'), '', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\py\antigravity_common\data_dir.py'), '# data_dir', $utf8NoBom)
+
+        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'plugin.json'), '{"name":"serial-monitor","version":"3.0.0"}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'README.md'), '# Mock', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'LICENSE'), 'MIT', $utf8NoBom)
-        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'CHANGELOG.md'), '# 2.0.0', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'CHANGELOG.md'), '# 3.0.0', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'docs\ARCHITECTURE.md'), '# Arch', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'assets\logo.svg'), '<svg/>', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'assets\panel-dark.png'), 'png', $utf8NoBom)
@@ -309,6 +341,7 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'sidecars\monitor\index.html'), '<html/>', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'sidecars\monitor\styles.css'), 'body{}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'sidecars\monitor\app.js'), '// app', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'sidecars\monitor\ui\api.js'), '// api', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'sidecars\monitor\sidecar.json'), '{"command":"node","args":["main.mjs"],"restart_policy":"always","env":{"SERIAL_MONITOR_SCRIPT":"stale"},"display_name":"Serial Monitor","description":"desc","has_web_ui":true,"ui_config":{"display_name":"Serial Monitor","views":[{"path":"/","entrypoint":"SIDECAR_UI_ENTRYPOINT_AUX_PANE","title":"Serial Monitor"}]}}', $utf8NoBom)
 
         $mockRegister = Join-Path $mockSrc 'Register-Plugin.ps1'
@@ -322,7 +355,11 @@ try {
             'assets\logo.svg',
             'tools\_serial_monitor\__init__.py',
             'tools\_serial_monitor\cli.py',
-            'sidecars\monitor\paths.mjs'
+            'sidecars\monitor\paths.mjs',
+            'sidecars\monitor\ui\api.js',
+            'shared\js\sidecarBootstrap.mjs',
+            'shared\ui\twoClickArm.js',
+            'shared\py\antigravity_common\data_dir.py'
         )) {
             Assert-True ([System.IO.File]::Exists((Join-Path $mockDest $expected))) "Mock bundle missing '$expected'"
         }
@@ -332,22 +369,65 @@ try {
         $mockSidecarCfg = ([System.IO.File]::ReadAllText((Join-Path $mockDest 'sidecars\monitor\sidecar.json'), $utf8Strict)) | ConvertFrom-Json
         Assert-True ($null -eq $mockSidecarCfg.env.PSObject.Properties['SERIAL_MONITOR_SCRIPT']) 'Register-Plugin.ps1 must strip SERIAL_MONITOR_SCRIPT from sidecar.json env'
 
-        # Remove optional files & modules from mock source, seed empty tools\__pycache__, and re-run
+        # Remove optional files & modules from mock source, seed tools\__pycache__\stale.pyc, and re-run
         Remove-Item -LiteralPath (Join-Path $mockSrc 'CHANGELOG.md') -Force
-        Remove-Item -LiteralPath (Join-Path $mockSrc 'LICENSE') -Force
         Remove-Item -LiteralPath (Join-Path $mockSrc 'docs\ARCHITECTURE.md') -Force
         Remove-Item -LiteralPath (Join-Path $mockSrc 'tools\_serial_monitor\cli.py') -Force
         Remove-Item -LiteralPath (Join-Path $mockSrc 'sidecars\monitor\paths.mjs') -Force
+        Remove-Item -LiteralPath (Join-Path $mockSrc 'sidecars\monitor\ui\api.js') -Force
         [System.IO.Directory]::CreateDirectory((Join-Path $mockDest 'tools\__pycache__')) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $mockDest 'tools\__pycache__\stale.pyc'), 'pyc', $utf8NoBom)
 
         & $mockRegister -PluginRoot $mockDest | Out-Null
 
         Assert-True (-not [System.IO.File]::Exists((Join-Path $mockDest 'CHANGELOG.md'))) 'Removed CHANGELOG.md must be pruned from destination'
-        Assert-True (-not [System.IO.File]::Exists((Join-Path $mockDest 'LICENSE'))) 'Removed LICENSE must be pruned from destination'
+        Assert-True ([System.IO.File]::Exists((Join-Path $mockDest 'LICENSE'))) 'Required LICENSE must remain in destination'
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $mockDest 'docs'))) 'Empty docs/ after all docs removed must be removed'
         Assert-True (-not [System.IO.File]::Exists((Join-Path $mockDest 'tools\_serial_monitor\cli.py'))) 'Removed _serial_monitor module must be pruned'
         Assert-True (-not [System.IO.File]::Exists((Join-Path $mockDest 'sidecars\monitor\paths.mjs'))) 'Removed sidecar .mjs must be pruned'
-        Assert-True (-not [System.IO.Directory]::Exists((Join-Path $mockDest 'tools\__pycache__'))) 'Empty tools\__pycache__\ must be pruned'
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $mockDest 'sidecars\monitor\ui\api.js'))) 'Removed sidecar ui/*.js must be pruned'
+        Assert-True (-not [System.IO.Directory]::Exists((Join-Path $mockDest 'tools\__pycache__'))) 'tools\__pycache__\ and *.pyc must be pruned'
+    }
+
+    Assert-Test '6. Standalone unpacked release zip registers cleanly and runs without git or submodule' {
+        $buildRel = Join-Path $repoRoot 'shared\ps\Build-PluginRelease.ps1'
+        Assert-True ([System.IO.File]::Exists($buildRel)) 'shared\ps\Build-PluginRelease.ps1 must exist'
+
+        $distOut = Join-Path $testRoot 'dist_rel'
+        $manifestObj = ([System.IO.File]::ReadAllText((Join-Path $repoRoot 'plugin.json'), $utf8Strict)) | ConvertFrom-Json
+        $tagVer = "v$($manifestObj.version)"
+
+        & $buildRel -RepoRoot $repoRoot -TagName $tagVer -OutputDir $distOut | Out-Null
+        $pluginIdVal = if ($manifestObj.PSObject.Properties['id'] -and $manifestObj.id) { [string]$manifestObj.id } else { [string]$manifestObj.name }
+        $zipPath = Join-Path $distOut "$pluginIdVal-$tagVer.zip"
+        Assert-True ([System.IO.File]::Exists($zipPath)) "Release zip missing: $zipPath"
+        Assert-True ([System.IO.File]::Exists((Join-Path $distOut 'SHA256SUMS.txt'))) 'SHA256SUMS.txt missing'
+
+        $unpackedDir = Join-Path $testRoot 'unpacked_rel'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $unpackedDir)
+
+        Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir '.git'))) 'Release zip must not contain .git'
+        Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir 'shared\.git'))) 'Release zip must not contain shared\.git'
+
+        $standaloneDest = Join-Path $testRoot 'standalone_installed'
+        & (Join-Path $unpackedDir 'Register-Plugin.ps1') -PluginRoot $standaloneDest | Out-Null
+
+        $pycStandalone = @(Get-ChildItem -LiteralPath $standaloneDest -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq '__pycache__' -or $_.Name -like '*.pyc' })
+        Assert-Equal $pycStandalone.Count 0 'Standalone installed bundle must contain zero __pycache__ or *.pyc files'
+
+        Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\js\sidecarBootstrap.mjs'))) 'Standalone bundle missing shared/js/sidecarBootstrap.mjs'
+        Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ui\twoClickArm.js'))) 'Standalone bundle missing shared/ui/twoClickArm.js'
+        Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\py\antigravity_common\data_dir.py'))) 'Standalone bundle missing shared/py/antigravity_common/data_dir.py'
+
+        . (Join-Path $repoRoot 'shared\ps\TestEnvResolvers.ps1')
+        $pyExe = Resolve-PythonToolCommand -Optional
+        if ($null -ne $pyExe) {
+            $probeOut = & $pyExe -B (Join-Path $standaloneDest 'tools\serial_monitor.py') '_probe-pid' $PID
+            Assert-Equal $LASTEXITCODE 0 'Standalone installed tools/serial_monitor.py _probe-pid must exit 0'
+            $probeJson = ($probeOut | Out-String) | ConvertFrom-Json
+            Assert-True ([bool]$probeJson.ok) 'Standalone installed serial_monitor.py _probe-pid must return ok=true'
+        }
     }
 }
 finally {

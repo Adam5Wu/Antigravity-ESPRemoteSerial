@@ -11,9 +11,10 @@ const VALID_SORT_BY = new Set(['endpoint', 'nickname']);
 const VALID_SORT_DIR = new Set(['asc', 'desc']);
 
 export class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code = 'INVALID_REQUEST') {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 

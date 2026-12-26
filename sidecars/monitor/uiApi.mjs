@@ -3,7 +3,8 @@
  */
 
 import { readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { jsonError } from '../../shared/js/sidecarBootstrap.mjs';
 import { indexActiveBrokersByKey, listActiveBrokers } from './brokerIpc.mjs';
 import { serializeBrokerInfo } from './session.mjs';
 import {
@@ -17,8 +18,14 @@ import {
 } from './targets.mjs';
 
 const STATIC_ASSETS = {
-  '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
-  '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
+  '/styles.css': ['styles.css', 'text/css; charset=utf-8', false],
+  '/app.js': ['app.js', 'application/javascript; charset=utf-8', false],
+  '/ui/api.js': ['ui/api.js', 'application/javascript; charset=utf-8', false],
+  '/ui/sort.js': ['ui/sort.js', 'application/javascript; charset=utf-8', false],
+  '/ui/armControls.js': ['ui/armControls.js', 'application/javascript; charset=utf-8', false],
+  '/ui/logView.js': ['ui/logView.js', 'application/javascript; charset=utf-8', false],
+  '/ui/render.js': ['ui/render.js', 'application/javascript; charset=utf-8', false],
+  '/shared/ui/twoClickArm.js': ['ui/twoClickArm.js', 'application/javascript; charset=utf-8', true],
 };
 
 const BOOT_ASSET_VERSION = Date.now().toString(36);
@@ -45,13 +52,6 @@ export function renderIndexHtml(webRoot) {
   return html
     .replace('href="/styles.css"', `href="/styles.css?v=${getAssetVersion(webRoot, 'styles.css')}"`)
     .replace('src="/app.js"', `src="/app.js?v=${getAssetVersion(webRoot, 'app.js')}"`);
-}
-
-function jsonError(ResponseCtor, message, status = 400) {
-  return new ResponseCtor(JSON.stringify({ ok: false, error: message }), {
-    status,
-    contentType: 'application/json',
-  });
 }
 
 export async function buildMergedTargets({ stateStore, streamManager, clientId = null, activeBrokers = null }) {
@@ -101,6 +101,8 @@ export async function buildMergedTargets({ stateStore, streamManager, clientId =
 }
 
 export function registerUiApi(app, { webRoot, stateStore, streamManager, Response: ResponseCtor = FallbackResponse }) {
+  const sharedRoot = resolve(webRoot, '..', '..', 'shared');
+
   app.page('/', () =>
     new ResponseCtor(renderIndexHtml(webRoot), {
       contentType: 'text/html; charset=utf-8',
@@ -108,11 +110,12 @@ export function registerUiApi(app, { webRoot, stateStore, streamManager, Respons
     })
   );
 
-  for (const [route, [filename, contentType]] of Object.entries(STATIC_ASSETS)) {
+  for (const [route, [relPath, contentType, isShared]] of Object.entries(STATIC_ASSETS)) {
+    const filePath = isShared ? join(sharedRoot, relPath) : join(webRoot, relPath);
     app.api(
       route,
       () =>
-        new ResponseCtor(readFileSync(join(webRoot, filename), 'utf-8'), {
+        new ResponseCtor(readFileSync(filePath, 'utf-8'), {
           contentType,
           headers: { 'Cache-Control': 'no-store' },
         }),
@@ -134,7 +137,7 @@ export function registerUiApi(app, { webRoot, stateStore, streamManager, Respons
         sortDir: persisted.sortDir,
       };
     },
-    'GET'
+    'POST'
   );
 
   app.api(
@@ -150,7 +153,8 @@ export function registerUiApi(app, { webRoot, stateStore, streamManager, Respons
         };
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 400;
-        return jsonError(ResponseCtor, err.message || 'Invalid sort configuration', status);
+        const code = err instanceof HttpError && err.code ? err.code : 'INVALID_SORT_CONFIG';
+        return jsonError(ResponseCtor, err.message || 'Invalid sort configuration', status, { code });
       }
     },
     'POST'
@@ -176,7 +180,8 @@ export function registerUiApi(app, { webRoot, stateStore, streamManager, Respons
         };
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 400;
-        return jsonError(ResponseCtor, err.message || 'Invalid target configuration', status);
+        const code = err instanceof HttpError && err.code ? err.code : 'INVALID_TARGET';
+        return jsonError(ResponseCtor, err.message || 'Invalid target configuration', status, { code });
       }
     },
     'POST'
@@ -186,7 +191,9 @@ export function registerUiApi(app, { webRoot, stateStore, streamManager, Respons
     '/api/targets/delete',
     async (data) => {
       const key = canonicalTargetKey(data?.targetKey || '');
-      if (!key) return jsonError(ResponseCtor, 'Missing targetKey', 400);
+      if (!key) {
+        return jsonError(ResponseCtor, 'Missing targetKey', 400, { code: 'MISSING_TARGET_KEY' });
+      }
       const clientId = String(data?.clientId || '').trim() || null;
 
       stateStore.deleteSavedTarget(key);
@@ -226,7 +233,7 @@ export function registerUiApi(app, { webRoot, stateStore, streamManager, Respons
             baud = parseValidBaud(data?.baud, DEFAULT_BAUD);
           }
         } else {
-          throw new HttpError(400, 'Specify a targetKey or host/port configuration');
+          throw new HttpError(400, 'Specify a targetKey or host/port configuration', 'MISSING_TARGET');
         }
 
         const snapshot = await streamManager.connect({
@@ -257,7 +264,8 @@ export function registerUiApi(app, { webRoot, stateStore, streamManager, Respons
         };
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 502;
-        return jsonError(ResponseCtor, err.message || 'Failed to connect to serial broker', status);
+        const code = err instanceof HttpError && err.code ? err.code : 'CONNECT_FAILED';
+        return jsonError(ResponseCtor, err.message || 'Failed to connect to serial broker', status, { code });
       }
     },
     'POST'
@@ -271,7 +279,7 @@ export function registerUiApi(app, { webRoot, stateStore, streamManager, Respons
         const clientId = String(data?.clientId || 'default').trim() || 'default';
         const targetKey = data?.targetKey ? canonicalTargetKey(data.targetKey) : '';
         if (!targetKey) {
-          throw new HttpError(400, 'Missing targetKey');
+          throw new HttpError(400, 'Missing targetKey', 'MISSING_TARGET_KEY');
         }
         const pinned = Boolean(data?.pinned);
         const activeView = Boolean(data?.activeView);
@@ -298,7 +306,8 @@ export function registerUiApi(app, { webRoot, stateStore, streamManager, Respons
         };
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 502;
-        return jsonError(ResponseCtor, err.message || 'Failed to update pin state', status);
+        const code = err instanceof HttpError && err.code ? err.code : 'PIN_FAILED';
+        return jsonError(ResponseCtor, err.message || 'Failed to update pin state', status, { code });
       }
     },
     'POST'
@@ -332,22 +341,32 @@ export function registerUiApi(app, { webRoot, stateStore, streamManager, Respons
     '/api/stream',
     async (data) => {
       const targetKey = canonicalTargetKey(data?.targetKey || '');
-      if (!targetKey) return jsonError(ResponseCtor, 'Missing targetKey', 400);
+      if (!targetKey) {
+        return jsonError(ResponseCtor, 'Missing targetKey', 400, { code: 'MISSING_TARGET_KEY' });
+      }
 
+      const clientId = String(data?.clientId || 'default').trim() || 'default';
       const snapshot = await streamManager.poll({
         targetKey,
-        clientId: String(data?.clientId || 'default'),
+        clientId,
         sinceSeq: Number(data?.sinceSeq || 0),
         sinceStateSeq: Number(data?.sinceStateSeq || 0),
         waitMs: Number(data?.waitMs ?? 10_000),
       });
 
-      return {
+      const payload = {
         ok: true,
         ...snapshot,
       };
+      if (data?.includeTargets !== false) {
+        const persisted = stateStore.load();
+        payload.targets = await buildMergedTargets({ stateStore, streamManager, clientId });
+        payload.sortBy = persisted.sortBy;
+        payload.sortDir = persisted.sortDir;
+      }
+      return payload;
     },
-    'GET'
+    'POST'
   );
 
   app.api(
@@ -356,7 +375,7 @@ export function registerUiApi(app, { webRoot, stateStore, streamManager, Respons
       const targetKey = canonicalTargetKey(data?.targetKey || '');
       const action = String(data?.action || '').trim();
       if (!targetKey || !action) {
-        return jsonError(ResponseCtor, 'Missing targetKey or action', 400);
+        return jsonError(ResponseCtor, 'Missing targetKey or action', 400, { code: 'MISSING_ACTION_PARAMS' });
       }
 
       try {
@@ -369,7 +388,8 @@ export function registerUiApi(app, { webRoot, stateStore, streamManager, Respons
         };
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 502;
-        return jsonError(ResponseCtor, err.message || `Action '${action}' failed`, status);
+        const code = err instanceof HttpError && err.code ? err.code : 'ACTION_FAILED';
+        return jsonError(ResponseCtor, err.message || `Action '${action}' failed`, status, { code });
       }
     },
     'POST'

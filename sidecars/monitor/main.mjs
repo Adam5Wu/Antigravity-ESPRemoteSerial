@@ -2,16 +2,17 @@
  * Antigravity Sidecar Composition Root for Serial Monitor (`serial-monitor/monitor`).
  */
 
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { getAntigravityAppDataDir } from '../../shared/js/dataDir.mjs';
+import { createSidecarApp as createBootstrapApp, isEntrypoint } from '../../shared/js/sidecarBootstrap.mjs';
 import { createStateStore } from './stateStore.mjs';
 import { BrokerStreamManager } from './streamManager.mjs';
 import { registerUiApi } from './uiApi.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+const __dirname = dirname(fileURLToPath(import.meta.url));
 
 let sdkPromise = null;
 
@@ -25,9 +26,14 @@ async function loadSidecarSdk() {
           sdkPromise = null;
           throw err;
         }
-        const fallbackSdk = join(homedir(), '.gemini', 'antigravity', 'lib', 'node_modules', 'sidecar_sdk', 'index.mjs');
-        if (existsSync(fallbackSdk)) {
-          return await import(pathToFileURL(fallbackSdk).href);
+        const candidates = [
+          join(getAntigravityAppDataDir(), 'lib', 'node_modules', 'sidecar_sdk', 'index.mjs'),
+          join(homedir(), '.gemini', 'antigravity', 'lib', 'node_modules', 'sidecar_sdk', 'index.mjs'),
+        ];
+        for (const fallbackSdk of candidates) {
+          if (existsSync(fallbackSdk)) {
+            return await import(pathToFileURL(fallbackSdk).href);
+          }
         }
         sdkPromise = null;
         throw err;
@@ -38,10 +44,10 @@ async function loadSidecarSdk() {
 }
 
 export async function createSidecarApp(options = {}) {
-  const { SidecarApp } = await loadSidecarSdk();
+  const SidecarAppCtor = options.SidecarApp || (await loadSidecarSdk()).SidecarApp;
   const hasWebPort = options.webPort !== undefined && options.webPort !== null;
   const hasUiToken = options.uiToken !== undefined && options.uiToken !== null;
-  if (!hasWebPort && !hasUiToken) return new SidecarApp();
+  if (!hasWebPort && !hasUiToken) return new SidecarAppCtor();
 
   const keys = [
     'ANTIGRAVITY_LS_ADDRESS',
@@ -55,7 +61,7 @@ export async function createSidecarApp(options = {}) {
     process.env.ANTIGRAVITY_CSRF_TOKEN ||= 'sidecar-local';
     if (hasWebPort) process.env.ANTIGRAVITY_SIDECAR_WEB_PORT = String(options.webPort);
     if (hasUiToken) process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN = String(options.uiToken);
-    return new SidecarApp();
+    return new SidecarAppCtor();
   } finally {
     for (const [k, v] of Object.entries(saved)) {
       if (v === undefined) delete process.env[k];
@@ -65,63 +71,55 @@ export async function createSidecarApp(options = {}) {
 }
 
 export async function startSidecar(options = {}) {
-  const { Response } = await loadSidecarSdk();
-  const app = await createSidecarApp(options);
+  const ResponseCtor = options.Response || (await loadSidecarSdk()).Response;
   const stateStore = options.stateStore || createStateStore(options.stateFile);
   const streamManager = options.streamManager || new BrokerStreamManager(options);
 
-  registerUiApi(app, {
-    webRoot: __dirname,
-    stateStore,
-    streamManager,
-    Response,
+  let server = null;
+  const lifecycle = createBootstrapApp({
+    createApp: async () => {
+      const app = await createSidecarApp(options);
+      if (typeof app?.run === 'function') {
+        const origRun = app.run.bind(app);
+        app.run = async (...args) => {
+          server = await origRun(...args);
+          return server;
+        };
+      }
+      return app;
+    },
+    registerRoutes: (app) => {
+      registerUiApi(app, {
+        webRoot: __dirname,
+        stateStore,
+        streamManager,
+        Response: ResponseCtor,
+      });
+    },
+    onStart: () => {
+      console.log(`[serial_monitor] state file: ${stateStore.stateFile}`);
+    },
+    cleanup: () => {
+      streamManager.closeAll();
+    },
   });
 
-  console.log(`[serial_monitor] state file: ${stateStore.stateFile}`);
-  const server = await app.run();
+  const { app, stop } = await lifecycle.start({ autoRun: options.autoRun !== false });
+  const webPort = server?.address?.()?.port ?? app?.port ?? null;
+
   return {
     app,
     server,
-    webPort: server.address().port,
+    webPort,
     streamManager,
     stateStore,
-    close: async () => {
-      streamManager.closeAll();
-      await app.close();
-    },
+    close: () => stop('close'),
   };
 }
 
-function isEntrypoint() {
-  if (!process.argv[1]) return false;
-  let argPath;
-  let selfPath;
-  try {
-    argPath = realpathSync(process.argv[1]);
-    selfPath = realpathSync(__filename);
-  } catch {
-    argPath = resolve(process.argv[1]);
-    selfPath = resolve(__filename);
-  }
-  return process.platform === 'win32'
-    ? argPath.toLowerCase() === selfPath.toLowerCase()
-    : argPath === selfPath;
-}
-
-if (isEntrypoint()) {
-  startSidecar()
-    .then((handle) => {
-      let shuttingDown = false;
-      const shutdown = () => {
-        if (shuttingDown) return;
-        shuttingDown = true;
-        handle.close().finally(() => process.exit(0));
-      };
-      process.on('SIGINT', shutdown);
-      process.on('SIGTERM', shutdown);
-    })
-    .catch((err) => {
-      console.error('[serial_monitor] Sidecar failed to start:', err);
-      process.exit(1);
-    });
+if (isEntrypoint(import.meta.url)) {
+  startSidecar().catch((err) => {
+    console.error('[serial_monitor] Sidecar failed to start:', err);
+    process.exit(1);
+  });
 }

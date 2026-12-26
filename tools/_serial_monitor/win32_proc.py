@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import os
+from contextlib import suppress
+from ctypes import wintypes
 
 from .paths import normalize_start_ft
 
@@ -149,7 +150,7 @@ def find_antigravity_host_process() -> tuple[int | None, str | None]:
     """
     if os.name != "nt":
         return None, None
-    try:
+    with suppress(Exception):
         TH32CS_SNAPPROCESS = 0x00000002
 
         class PROCESSENTRY32W(ctypes.Structure):
@@ -200,8 +201,6 @@ def find_antigravity_host_process() -> tuple[int | None, str | None]:
             return agy_match
         if ls_match:
             return ls_match
-    except Exception:
-        pass
     return None, None
 
 

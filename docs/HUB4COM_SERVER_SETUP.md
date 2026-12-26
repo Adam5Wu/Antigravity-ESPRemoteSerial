@@ -1,30 +1,30 @@
 # Setting Up `hub4com` (`com2tcp-rfc2217`) on the USB Host (Windows)
 
-When running Google Antigravity inside a non-Administrator Windows VM (e.g. Hyper-V, VMware, Windows Sandbox) or a separate Windows workstation while physical ESP8266 boards are plugged into another Windows host, [`hub4com`](https://sourceforge.net/projects/com0com/files/hub4com/) exposes physical `COM` ports over TCP using **RFC 2217** (including dynamic baud rate switching between `74880` and `2000000` and `DTR`/`RTS` auto-reset control lines).
+When running Google Antigravity inside a non-Administrator Windows VM (Hyper-V, VMware, Windows Sandbox) or a separate Windows workstation while physical ESP8266 boards attach to another Windows host, [hub4com](https://sourceforge.net/projects/com0com/files/hub4com/) exposes physical COM ports over TCP using **RFC 2217** (including dynamic baud switching and DTR/RTS auto-reset control lines).
 
-Unlike kernel-mode virtual COM port drivers (`com0com`), **no Administrator privileges or drivers are required on the Antigravity client machine** — `pio_hub4com_rfc2217.py` and `serial_monitor.py` speak RFC 2217 directly in user space over TCP.
+Unlike kernel-mode virtual COM port drivers such as com0com, **no Administrator privileges or drivers are required on the Antigravity client machine** — the bundled Python helpers speak RFC 2217 directly in user space over TCP.
 
 ---
 
 ## 1. Prerequisites on the USB Host
 
-1. Download **hub4com** from the [`com0com` / `hub4com` project](https://sourceforge.net/projects/com0com/files/hub4com/). (`hub4com.exe` runs purely in user space; no signed kernel driver installation is needed to bridge a physical `COMx` port to TCP.)
-2. Plug in your ESP8266 board / USB-UART adapter (CH340, CP2102N, FT232, etc.) and check its port name in **Device Manager** (for example, `COM4`).
+1. Download **hub4com** from the [com0com / hub4com project](https://sourceforge.net/projects/com0com/files/hub4com/) (runs purely in user space with no signed kernel driver needed to bridge a physical COM port to TCP).
+2. Plug in your ESP8266 board / USB-UART adapter (CH340, CP2102N, FT232, etc.) and note its port name in **Device Manager** (for example COM4).
 
 ---
 
 ## 2. Starting the RFC 2217 Bridge
 
-Use `com2tcp-rfc2217.bat` (shipped alongside `hub4com.exe`) to expose the physical COM port on a TCP port (for example, `3030`):
+Use `com2tcp-rfc2217.bat` (shipped alongside hub4com) to expose the physical COM port on a TCP port (for example 3030):
 
 ```bat
 com2tcp-rfc2217.bat \\.\COM4 3030
 ```
 
 > [!TIP]
-> Always use the `\\.\COM<N>` Windows device namespace (required for `COM10` and above, and works identically for `COM1`–`COM9`).
+> Always use the `\\.\COM<N>` Windows device namespace (required for COM10 and above, and works identically for COM1–COM9).
 
-To host multiple ESP8266 boards on the same USB host, launch one `com2tcp-rfc2217.bat` instance per board on separate TCP ports:
+To host multiple ESP8266 boards on the same USB host, launch one bridge instance per board on separate TCP ports:
 
 ```bat
 start "ESP8266-1 (COM4)" com2tcp-rfc2217.bat \\.\COM4 3030
@@ -58,14 +58,14 @@ python -c "import socket; s = socket.create_connection(('192.168.1.50', 3030), t
 
 ## 4. Client-Side RFC 2217 Compatibility (`pio_hub4com_rfc2217.py`)
 
-Stock `pyserial` and PlatformIO `esptool.py` hit four protocol and timing issues against `com2tcp-rfc2217.bat` (`?ign_set_control`, Telnet `TRANSMIT-BINARY` negotiation, redundant `_reconfigure_port()` round-trips on `timeout` changes, and split NodeMCU `DTR`/`RTS` reset packets). `tools/pio_hub4com_rfc2217.py` and `tools/serial_monitor.py` handle all four transparently on the Antigravity client side — see [**`ARCHITECTURE.md`**](ARCHITECTURE.md) for the full technical breakdown.
+Stock pyserial and PlatformIO esptool hit four protocol and timing issues against the hub4com bridge: DTR/RTS handshake locking (`?ign_set_control`), Telnet binary mode negotiation, redundant port reconfiguration round-trips on timeout changes, and split NodeMCU reset packets. `tools/pio_hub4com_rfc2217.py` and `tools/serial_monitor.py` handle all four transparently on the Antigravity client side — see [ARCHITECTURE.md](ARCHITECTURE.md) for the full technical breakdown.
 
 ---
 
 ## 5. ESP8266 Baud Rates (`74880` Monitor / `2000000` Upload)
 
 - **Boot & Console Monitoring (`74880` baud)**:
-  - With a standard `26 MHz` crystal, the ESP8266 ROM bootloader emits reset reason and boot mode diagnostics (`boot mode:(3,6)` vs `(1,7)`) at **`74880` baud** (also the default console rate in `ESP8266_RTOS_SDK`). `com2tcp-rfc2217` forwards arbitrary non-standard Win32 baud rates like `74880` cleanly.
+  - With a standard 26 MHz crystal, the ESP8266 ROM bootloader emits reset reason and boot mode diagnostics at **74880 baud** (also the default console rate in ESP8266 RTOS SDK). The bridge forwards arbitrary non-standard Win32 baud rates like 74880 cleanly.
 - **High-Speed Flashing (`2,000,000` baud)**:
-  - Hardware stress-testing (`write_flash --verify`, compressed `-z` and uncompressed `-u`) over `com2tcp-rfc2217` confirmed zero-error flashing up to **`2,000,000` baud** (`921600`, `1000000`, `1152000`, `1500000`, `1843200`, `2000000`).
-  - Both ESP8266's `80 MHz` UART clock (`80 / 40 = 2.0 MHz`) and modern `12 / 24 / 48 MHz` USB-UART bridges (CH340, CP2102N, FT232H) have **`0.00%` divisor error** at `2,000,000` baud (`>= 2,048,000` is rejected by Windows UART drivers). Select the rate with `upload_speed = 2000000` in the project's `platformio.ini` (PlatformIO has no environment-variable override); if an older USB-UART IC caps out lower, use `upload_speed = 921600`.
+  - Hardware stress-testing over the bridge confirmed zero-error flashing up to **2,000,000 baud** (`921600`, `1000000`, `1152000`, `1500000`, `1843200`, `2000000`).
+  - Both ESP8266's 80 MHz UART clock and modern USB-UART bridges (CH340, CP2102N, FT232H) have zero divisor error at 2,000,000 baud (rates at or above 2,048,000 are rejected by Windows UART drivers). Set `upload_speed = 2000000` in your project `platformio.ini` (or fall back to `921600` on older USB-UART bridges).

@@ -9,18 +9,29 @@ import { createAppSandbox, makeElement } from './helpers/app_harness.mjs';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..');
 
-test('UI app.js and styles.css contain storage tier telemetry, meta-warn failover, and unresponsive controls', () => {
-  const appJs = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
-  const stylesCss = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'styles.css'), 'utf-8');
+test('UI modules and styles.css contain storage tier telemetry, meta-warn failover, and unresponsive controls', () => {
+  const uiDir = join(REPO_ROOT, 'sidecars', 'monitor');
+  const uiSources = [
+    'app.js',
+    join('ui', 'api.js'),
+    join('ui', 'sort.js'),
+    join('ui', 'armControls.js'),
+    join('ui', 'logView.js'),
+    join('ui', 'render.js'),
+  ]
+    .map((rel) => readFileSync(join(uiDir, rel), 'utf-8'))
+    .join('\n');
+  const stylesCss = readFileSync(join(uiDir, 'styles.css'), 'utf-8');
 
-  assert.match(appJs, /failed over\|unavailable/);
-  assert.match(appJs, /logStorage:\s*state\.liveBroker\.logStorage/);
-  assert.match(appJs, /' · RAM'/);
-  assert.match(appJs, /' · Disk'/);
-  assert.equal(appJs.includes("' · SSD'"), false);
-  assert.equal(appJs.includes("' · FILE'"), false);
-  assert.match(appJs, /state-unresponsive/);
-  assert.match(appJs, /'Unresponsive'/);
+  assert.match(uiSources, /failed over\|unavailable/);
+  assert.match(uiSources, /logStorage:\s*state\.liveBroker\.logStorage/);
+  assert.match(uiSources, /' · RAM'/);
+  assert.match(uiSources, /' · Disk'/);
+  assert.equal(uiSources.includes("' · SSD'"), false);
+  assert.equal(uiSources.includes("' · FILE'"), false);
+  assert.match(uiSources, /state-unresponsive/);
+  assert.match(uiSources, /'Unresponsive'/);
+  assert.equal(/\bTARGETS_POLL_MS\b/.test(uiSources), false, 'Legacy 2.5s /api/targets polling must be removed');
   assert.match(stylesCss, /--state-color\b/);
   assert.match(stylesCss, /\.chip-dot\.streaming,\s*\.chip-dot\.unresponsive\s*\{[^}]*box-shadow:/);
   assert.match(stylesCss, /\.status-pill\.state-idle\s*\{[^}]*background:\s*var\(--sm-badge-bg\)/);
@@ -1038,6 +1049,103 @@ test('Phase 3: incremental filterMatchCount/filterTotalPool, MAX_CLIENT_LINES ev
     assert.equal(hooks.state.filterTotalPool, expectedPool);
     assert.equal(hooks.state.filterMatchCount, expectedMatches);
     assert.equal(getEl('filter-count').textContent, `${expectedMatches}/${expectedPool}`);
+  } finally {
+    cleanup();
+  }
+});
+
+test('UI uses POST for /api/targets and /api/stream and folds targets updates from /api/stream', async () => {
+  const key = 'rfc2217://192.168.56.40:3030';
+  const baseTarget = {
+    targetKey: key,
+    portUrl: `${key}?ign_set_control`,
+    isRemote: true,
+    host: '192.168.56.40',
+    port: 3030,
+    displayEndpoint: '192.168.56.40:3030',
+    configuredBaud: 74880,
+    nickname: 'Initial',
+    saved: true,
+    active: true,
+    pinned: false,
+    uiAttached: false,
+    unreadCount: 0,
+    broker: { pid: 101, state: 'streaming', unresponsive: false, baud: 74880, watcherCount: 1, watchers: [], bytesRx: 1, linesLogged: 1, logStorage: 'disk', logFile: 'C:\\a.log' },
+  };
+  const updatedTarget = { ...baseTarget, nickname: 'FromStream' };
+
+  const requests = [];
+  let streamTurn = 0;
+
+  const mockFetch = async (path, options = {}) => {
+    const urlPath = String(path).split('?')[0];
+    const method = String(options.method || 'GET').toUpperCase();
+    const body = options.body ? JSON.parse(options.body) : null;
+    requests.push({ urlPath, method, body });
+
+    if (urlPath === '/api/targets') {
+      return { ok: true, status: 200, json: async () => ({ ok: true, targets: [baseTarget], lastSelectedTargetKey: key }) };
+    }
+    if (urlPath === '/api/connect') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          targets: [{ ...baseTarget, uiAttached: true }],
+          snapshot: { targetKey: key, sessionId: 's1', streamState: 'attached', stateSeq: 1, seq: 1, lines: [], broker: baseTarget.broker },
+        }),
+      };
+    }
+    if (urlPath === '/api/stream') {
+      streamTurn += 1;
+      if (streamTurn === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            streamState: 'attached',
+            stateSeq: 1,
+            seq: 2,
+            lines: [{ seq: 2, fullTs: '', ts: '00:00:02.000', kind: 'device', text: 'streamed-target-sync' }],
+            targets: [{ ...updatedTarget, uiAttached: true }],
+            broker: updatedTarget.broker,
+          }),
+        };
+      }
+      return await new Promise((resolve) => {
+        if (options.signal) {
+          options.signal.addEventListener('abort', () => {
+            resolve({ ok: true, status: 200, json: async () => ({ ok: true, streamState: 'detached', stateSeq: 2, seq: 2, lines: [] }) });
+          });
+        }
+      });
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, targets: [updatedTarget] }) };
+  };
+
+  const { getEl, runApp, cleanup } = createAppSandbox({ fetchImpl: mockFetch });
+  try {
+    runApp('');
+    await new Promise((r) => setTimeout(r, 30));
+    await getEl('btn-attach').dispatch('click');
+    await new Promise((r) => setTimeout(r, 40));
+
+    const targetsReq = requests.find((r) => r.urlPath === '/api/targets');
+    assert.ok(targetsReq);
+    assert.equal(targetsReq.method, 'POST');
+    assert.ok(targetsReq.body && targetsReq.body.clientId);
+
+    const streamReq = requests.find((r) => r.urlPath === '/api/stream');
+    assert.ok(streamReq);
+    assert.equal(streamReq.method, 'POST');
+    assert.equal(streamReq.body.targetKey, key);
+
+    const firstChip = getEl('target-strip').children[0];
+    assert.ok(firstChip);
+    const chipTitle = firstChip.children.find((c) => String(c.className).includes('chip-title'));
+    assert.equal(chipTitle?.textContent, 'FromStream');
   } finally {
     cleanup();
   }

@@ -6,7 +6,35 @@ import datetime as dt
 import hashlib
 import os
 import re
+import sys
+from pathlib import Path
 from urllib.parse import urlsplit
+
+
+def ensure_shared_py_on_path() -> None:
+    try:
+        import antigravity_common.data_dir  # noqa: F401
+        return
+    except ImportError:
+        pass
+    for candidate in (Path(__file__).resolve(), Path(os.path.abspath(__file__))):
+        try:
+            shared_py = candidate.parents[2] / "shared" / "py"
+        except IndexError:
+            continue
+        if (shared_py / "antigravity_common" / "data_dir.py").is_file():
+            shared_str = str(shared_py)
+            if shared_str not in sys.path:
+                sys.path.insert(0, shared_str)
+            return
+
+
+ensure_shared_py_on_path()
+
+from antigravity_common.data_dir import (  # noqa: E402
+    get_antigravity_app_data_dir,
+    resolve_own_sidecar_data_dir,
+)
 
 DEFAULT_BAUD = 74880
 DEFAULT_IDLE_TIMEOUT = 60.0
@@ -25,14 +53,28 @@ FACADE_SCRIPT_PATH = os.path.abspath(
 def resolve_app_data_dir() -> str:
     env_val = (os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip()
     if env_val:
-        return os.path.abspath(env_val)
-    return os.path.join(os.path.expanduser("~"), ".gemini", "antigravity")
+        return str(get_antigravity_app_data_dir())
+    exe_dir = (os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR") or "").strip()
+    if exe_dir:
+        norm_exe = os.path.abspath(exe_dir).rstrip("\\/")
+        suffix = os.path.join("sidecar_data", "serial-monitor", "monitor", "data")
+        if norm_exe.lower().endswith(os.path.sep + suffix.lower()):
+            derived = norm_exe[: -(len(suffix) + 1)]
+            if derived:
+                return derived
+    return str(get_antigravity_app_data_dir())
 
 
 def resolve_data_dir() -> str:
-    # CLI strictly resolves from ANTIGRAVITY_APP_DATA_DIR -> ~/.gemini/antigravity;
-    # NEVER read ANTIGRAVITY_EXECUTABLE_DATA_DIR (prevents cross-plugin env leakage).
-    return os.path.join(resolve_app_data_dir(), "sidecar_data", "serial-monitor", "monitor", "data")
+    # Resolve own sidecar data dir from ANTIGRAVITY_APP_DATA_DIR (or own serial-monitor executable dir),
+    # ignoring foreign plugins' ANTIGRAVITY_EXECUTABLE_DATA_DIR to prevent cross-plugin IPC split-brain.
+    return str(
+        resolve_own_sidecar_data_dir(
+            "serial-monitor",
+            "monitor",
+            env={"ANTIGRAVITY_APP_DATA_DIR": resolve_app_data_dir()},
+        )
+    )
 
 
 def resolve_runtime_dir() -> str:
@@ -56,7 +98,7 @@ def canonical_target_key(port_spec: str) -> str:
 
 
 def key_digest(target_key: str) -> str:
-    return hashlib.sha1(target_key.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha1(target_key.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
 
 
 def runtime_file_for_key(prefix: str, target_key: str, ext: str) -> str:

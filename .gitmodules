@@ -1,0 +1,4 @@
+[submodule "shared"]
+	path = shared
+	url = https://github.com/Adam5Wu/Antigravity-PluginCommon.git
+	branch = dev

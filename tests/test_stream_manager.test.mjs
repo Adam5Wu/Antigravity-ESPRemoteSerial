@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import { ensureBroker, findActiveBroker } from '../sidecars/monitor/brokerIpc.mjs';
 import { startSidecar } from '../sidecars/monitor/main.mjs';
+import { getCiSidecarOverrides } from './helpers/mock_sidecar.mjs';
 import { discoverPythonExecutable } from '../sidecars/monitor/paths.mjs';
 import {
   BROKER_REPLAY_END_SENTINEL,
@@ -371,7 +372,7 @@ test('BrokerStreamManager preserves pinned sessions across tab switches, tracks 
   }
 });
 
-test('POST /api/pin validates input, preserves pin across /api/connect, and surfaces pinned/unreadCount on GET /api/targets', async () => {
+test('POST /api/pin validates input, preserves pin across /api/connect, and surfaces pinned/unreadCount on POST /api/targets', async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -412,7 +413,7 @@ test('POST /api/pin validates input, preserves pin across /api/connect, and surf
       timeout: 15_000,
     });
 
-    handle = await startSidecar({ webPort: 0, uiToken: 'pin-tok' });
+    handle = await startSidecar({ ...getCiSidecarOverrides(), webPort: 0, uiToken: 'pin-tok' });
     const baseUrl = `http://127.0.0.1:${handle.webPort}`;
     const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': 'pin-tok' };
 
@@ -454,8 +455,10 @@ test('POST /api/pin validates input, preserves pin across /api/connect, and surf
     sessA._pushLine({ seq: ++sessA.seq, fullTs: '', ts: '00:00:01.000', kind: 'device', text: 'line 1' });
     sessA._pushLine({ seq: ++sessA.seq, fullTs: '', ts: '00:00:01.100', kind: 'device', text: 'line 2' });
 
-    const tgtsRes = await fetch(`${baseUrl}/api/targets?clientId=${encodeURIComponent(clientId)}`, {
-      headers: { 'x-sidecar-token': 'pin-tok' },
+    const tgtsRes = await fetch(`${baseUrl}/api/targets`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ clientId }),
     });
     assert.equal(tgtsRes.status, 200);
     const tgtsJson = await tgtsRes.json();
@@ -634,12 +637,14 @@ test('real-broker end-to-end: background pin ignores replayed history, counts ex
     await emitLines(socketsA, ['hist-1', 'hist-2', 'hist-3', 'hist-4', 'hist-5']);
     await waitForBrokerLines(keyA, 5);
 
-    handle = await startSidecar({ webPort: 0, uiToken: 'e2e-tok' });
+    handle = await startSidecar({ ...getCiSidecarOverrides(), webPort: 0, uiToken: 'e2e-tok' });
     const baseUrl = `http://127.0.0.1:${handle.webPort}`;
     const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': 'e2e-tok' };
 
-    const initRes = await fetch(`${baseUrl}/api/targets?clientId=${clientId}`, {
-      headers: { 'x-sidecar-token': 'e2e-tok' },
+    const initRes = await fetch(`${baseUrl}/api/targets`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ clientId }),
     });
     const initJson = await initRes.json();
     assert.equal(initJson.targets.find((t) => t.targetKey === keyA).unreadCount, 0);
@@ -662,7 +667,7 @@ test('real-broker end-to-end: background pin ignores replayed history, counts ex
     await new Promise((r) => setTimeout(r, 80));
 
     const tgts1 = await (
-      await fetch(`${baseUrl}/api/targets?clientId=${clientId}`, { headers: { 'x-sidecar-token': 'e2e-tok' } })
+      await fetch(`${baseUrl}/api/targets`, { method: 'POST', headers, body: JSON.stringify({ clientId }) })
     ).json();
     assert.equal(tgts1.targets.find((t) => t.targetKey === keyA).unreadCount, 3);
 
@@ -692,7 +697,7 @@ test('real-broker end-to-end: background pin ignores replayed history, counts ex
     await waitForBrokerLines(keyA, 10);
 
     const tgts2 = await (
-      await fetch(`${baseUrl}/api/targets?clientId=${clientId}`, { headers: { 'x-sidecar-token': 'e2e-tok' } })
+      await fetch(`${baseUrl}/api/targets`, { method: 'POST', headers, body: JSON.stringify({ clientId }) })
     ).json();
     assert.equal(tgts2.targets.find((t) => t.targetKey === keyA).unreadCount, 2);
 

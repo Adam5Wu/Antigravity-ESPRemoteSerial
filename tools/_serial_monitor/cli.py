@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
-from collections import deque
 import json
 import os
 import socket
 import sys
 import time
+from collections import deque
 
 from .ipc import (
     FileLock,
@@ -190,7 +190,7 @@ def cmd_tail(args: argparse.Namespace) -> int:
                 sys.stderr.write(f"Mark label '{args.since_mark}' not found (available: {list(marks.keys())}).\n")
                 return 1
             offset = int(marks[args.since_mark])
-        with open(log_file, "r", encoding="utf-8", errors="replace") as fh:
+        with open(log_file, encoding="utf-8", errors="replace") as fh:
             fh.seek(offset)
             sys.stdout.write(fh.read())
         return 0
@@ -200,7 +200,7 @@ def cmd_tail(args: argparse.Namespace) -> int:
         return 1
     if args.lines == 0:
         return 0
-    with open(log_file, "r", encoding="utf-8", errors="replace") as fh:
+    with open(log_file, encoding="utf-8", errors="replace") as fh:
         recent = deque(fh, maxlen=args.lines)
     for line in recent:
         sys.stdout.write(line)

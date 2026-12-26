@@ -6,509 +6,489 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory = $false)]
-    [string[]]$Only = @()
+    [string[]]$Only = @(),
+
+    [Parameter(Mandatory = $false)]
+    [Alias('Serial')]
+    [switch]$Sequential,
+
+    [Parameter(Mandatory = $false)]
+    [string]$JsonReport = '',
+
+    [Parameter(Mandatory = $false)]
+    [switch]$QuietPass,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$CiOnly
 )
 
 Set-StrictMode -Version Latest
-$ErrorActionPreference = "Stop"
-
-function Resolve-AgyNodeCommand {
-    if (-not [string]::IsNullOrWhiteSpace($env:AGY_NODE_PATH) -and [System.IO.File]::Exists($env:AGY_NODE_PATH)) {
-        return $env:AGY_NODE_PATH
-    }
-    $cmd = Get-Command "agy-node.cmd" -ErrorAction SilentlyContinue
-    if ($null -ne $cmd -and (-not [string]::IsNullOrWhiteSpace($cmd.Source)) -and [System.IO.File]::Exists($cmd.Source)) {
-        return $cmd.Source
-    }
-    $fallback = Join-Path $env:APPDATA "Antigravity\bin\agy-node.cmd"
-    if ([System.IO.File]::Exists($fallback)) {
-        return $fallback
-    }
-    throw "agy-node.cmd was not found on PATH or at '$fallback' (set AGY_NODE_PATH to override)."
-}
-
-function Resolve-SidecarLoaderUri {
-    $candidates = New-Object System.Collections.Generic.List[string]
-    if (-not [string]::IsNullOrWhiteSpace($env:SIDECAR_SDK_LOADER)) {
-        $candidates.Add($env:SIDECAR_SDK_LOADER)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_APP_DATA_DIR)) {
-        $candidates.Add((Join-Path $env:ANTIGRAVITY_APP_DATA_DIR "lib\node_modules\sidecar_sdk\register_loader.js"))
-    }
-    $candidates.Add((Join-Path $env:USERPROFILE ".gemini\antigravity\lib\node_modules\sidecar_sdk\register_loader.js"))
-    foreach ($lp in $candidates) {
-        if (-not [string]::IsNullOrWhiteSpace($lp) -and [System.IO.File]::Exists($lp)) {
-            return ([System.Uri]$lp).AbsoluteUri
-        }
-    }
-    throw "sidecar_sdk register_loader.js was not found (checked SIDECAR_SDK_LOADER, ANTIGRAVITY_APP_DATA_DIR, and standard user path)."
-}
-
-function Resolve-PlatformIoPython {
-    param(
-        [switch]$AllowGenericFallback
-    )
-    $candidates = New-Object System.Collections.Generic.List[string]
-    if (-not [string]::IsNullOrWhiteSpace($env:SERIAL_MONITOR_PYTHON)) {
-        $candidates.Add($env:SERIAL_MONITOR_PYTHON)
-    }
-    $candidates.Add((Join-Path $env:USERPROFILE ".platformio\penv\Scripts\python.exe"))
-    $candidates.Add((Join-Path $env:USERPROFILE "scoop\persist\uv\tools\versions\platformio\Scripts\python.exe"))
-    $candidates.Add((Join-Path $env:USERPROFILE "scoop\persist\uv\tools\platformio\Scripts\python.exe"))
-    if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
-        $candidates.Add((Join-Path $env:APPDATA "uv\tools\platformio\Scripts\python.exe"))
-        $candidates.Add((Join-Path $env:APPDATA "uv\tools\versions\platformio\Scripts\python.exe"))
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $candidates.Add((Join-Path $env:LOCALAPPDATA "uv\tools\platformio\Scripts\python.exe"))
-        $candidates.Add((Join-Path $env:LOCALAPPDATA "uv\tools\versions\platformio\Scripts\python.exe"))
-    }
-    $candidates.Add((Join-Path $env:USERPROFILE "pipx\venvs\platformio\Scripts\python.exe"))
-
-    foreach ($c in $candidates) {
-        if (-not [string]::IsNullOrWhiteSpace($c) -and [System.IO.File]::Exists($c)) {
-            return $c
-        }
-    }
-
-    if ($AllowGenericFallback) {
-        $uvPyRoot = Join-Path $env:USERPROFILE "scoop\persist\uv\python\versions"
-        if ([System.IO.Directory]::Exists($uvPyRoot)) {
-            $pyExe = Get-ChildItem -LiteralPath $uvPyRoot -Filter "python.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($null -ne $pyExe) {
-                return $pyExe.FullName
-            }
-        }
-        foreach ($cmdName in @("python", "py")) {
-            $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
-            if ($null -ne $cmd -and [System.IO.File]::Exists($cmd.Source)) {
-                return $cmd.Source
-            }
-        }
-    }
-
-    throw "PlatformIO Python executable was not found (checked SERIAL_MONITOR_PYTHON, ~/.platformio/penv, uv tools, and pipx)."
-}
-
-function Invoke-EncodingAndSyntaxSuite {
-    param(
-        [Parameter(Mandatory = $true)][string]$RepoRoot,
-        [Parameter(Mandatory = $true)][string]$AgyNode
-    )
-
-    $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
-    $passed = 0
-    $failed = 0
-
-    $assertCheck = {
-        param(
-            [string]$Name,
-            [scriptblock]$Body
-        )
-        try {
-            & $Body
-            Write-Host "[PASS] $Name" -ForegroundColor Green
-            $script:__encPassed++
-        }
-        catch {
-            Write-Host "[FAIL] ${Name}: $($_.Exception.Message)" -ForegroundColor Red
-            $script:__encFailed++
-        }
-    }
-
-    $script:__encPassed = 0
-    $script:__encFailed = 0
-
-    $allFiles = @(
-        Get-ChildItem -LiteralPath $RepoRoot -Recurse -File -Force | Where-Object {
-            $rel = $_.FullName.Substring($RepoRoot.Length).TrimStart('\')
-            $rel -notmatch '(^|\\)(\.git|node_modules|__pycache__|\.pytest_cache)(\\|$)'
-        }
-    )
-    if ($allFiles.Count -eq 0) {
-        throw "No files discovered under '$RepoRoot'."
-    }
-
-    $ps1Files = @($allFiles | Where-Object { $_.Extension.Equals('.ps1', [System.StringComparison]::OrdinalIgnoreCase) })
-    $noBomExtensions = @('.json', '.mjs', '.js', '.py', '.md', '.css', '.html', '.svg')
-    $noBomExactNames = @('.gitignore', 'LICENSE')
-    $noBomFiles = @(
-        $allFiles | Where-Object {
-            ($noBomExtensions -contains $_.Extension.ToLowerInvariant()) -or
-            ($noBomExactNames -contains $_.Name)
-        }
-    )
-
-    & $assertCheck "PS1 UTF-8 BOM + strict UTF-8 + PowerShell 5.1 AST parse ($($ps1Files.Count) files)" {
-        if ($ps1Files.Count -lt 2) {
-            throw "Expected at least 2 .ps1 files, found $($ps1Files.Count)."
-        }
-        foreach ($f in $ps1Files) {
-            $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
-            if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
-                throw "Missing UTF-8 BOM in '$($f.FullName)'."
-            }
-            $payload = New-Object byte[] ($bytes.Length - 3)
-            [Array]::Copy($bytes, 3, $payload, 0, $payload.Length)
-            [void]$strictUtf8.GetString($payload)
-
-            $tokens = $null
-            $parseErrors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$parseErrors)
-            if ($null -ne $parseErrors -and $parseErrors.Count -gt 0) {
-                $errText = ($parseErrors | ForEach-Object { "Line $($_.Extent.StartLineNumber): $($_.Message)" }) -join "; "
-                throw "PS 5.1 AST parse error(s) in '$($f.FullName)': $errText"
-            }
-        }
-    }
-
-    & $assertCheck "Non-PS1 UTF-8 without BOM + strict UTF-8 ($($noBomFiles.Count) files)" {
-        if ($noBomFiles.Count -lt 10) {
-            throw "Expected at least 10 non-PS1 text files, found $($noBomFiles.Count)."
-        }
-        foreach ($f in $noBomFiles) {
-            $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
-            if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
-                throw "Unexpected UTF-8 BOM in '$($f.FullName)'."
-            }
-            [void]$strictUtf8.GetString($bytes)
-        }
-    }
-
-    & $assertCheck "JSON schema & manifest validation" {
-        $jsonFiles = @($allFiles | Where-Object { $_.Extension.Equals('.json', [System.StringComparison]::OrdinalIgnoreCase) })
-        if ($jsonFiles.Count -lt 3) {
-            throw "Expected at least 3 JSON files, found $($jsonFiles.Count)."
-        }
-        foreach ($jf in $jsonFiles) {
-            $raw = [System.IO.File]::ReadAllText($jf.FullName, $strictUtf8)
-            $parsed = $raw | ConvertFrom-Json
-            if ($null -eq $parsed) {
-                throw "Parsed null JSON from '$($jf.FullName)'."
-            }
-        }
-
-        $pluginJson = ([System.IO.File]::ReadAllText((Join-Path $RepoRoot "plugin.json"), $strictUtf8)) | ConvertFrom-Json
-        if ($pluginJson.name -ne "serial-monitor") {
-            throw "plugin.json.name expected 'serial-monitor', got '$($pluginJson.name)'."
-        }
-
-        $sidecarJson = ([System.IO.File]::ReadAllText((Join-Path $RepoRoot "sidecars\monitor\sidecar.json"), $strictUtf8)) | ConvertFrom-Json
-        $entrypoint = $sidecarJson.ui_config.views[0].entrypoint
-        if ($entrypoint -ne "SIDECAR_UI_ENTRYPOINT_AUX_PANE") {
-            throw "sidecar.json entrypoint expected 'SIDECAR_UI_ENTRYPOINT_AUX_PANE', got '$entrypoint'."
-        }
-
-        $pkgJson = ([System.IO.File]::ReadAllText((Join-Path $RepoRoot "sidecars\monitor\package.json"), $strictUtf8)) | ConvertFrom-Json
-        if ($pkgJson.type -ne "module") {
-            throw "sidecars/monitor/package.json type expected 'module', got '$($pkgJson.type)'."
-        }
-    }
-
-    $jsFiles = @($allFiles | Where-Object { $_.Extension.ToLowerInvariant() -in @('.mjs', '.js') })
-    & $assertCheck "Node.js syntax check (--check) on all .mjs/.js files ($($jsFiles.Count) files)" {
-        if ($jsFiles.Count -lt 3) {
-            throw "Expected at least 3 .mjs/.js files, found $($jsFiles.Count)."
-        }
-        foreach ($jf in $jsFiles) {
-            $prevEap = $ErrorActionPreference
-            try {
-                $ErrorActionPreference = "Continue"
-                $out = & $AgyNode --check $jf.FullName 2>&1
-                $ec = $LASTEXITCODE
-            }
-            finally {
-                $ErrorActionPreference = $prevEap
-            }
-            if ($ec -ne 0) {
-                throw "agy-node --check failed for '$($jf.FullName)' (exit $ec): $($out | Out-String)"
-            }
-        }
-    }
-
-    $pyFiles = @($allFiles | Where-Object { $_.Extension.Equals('.py', [System.StringComparison]::OrdinalIgnoreCase) })
-    & $assertCheck "Python py_compile check ($($pyFiles.Count) files, zero __pycache__ left in repo)" {
-        if ($pyFiles.Count -lt 1) {
-            throw "Expected at least 1 .py file, found 0."
-        }
-        $py = Resolve-PlatformIoPython -AllowGenericFallback
-        $tempPycDir = Join-Path ([System.IO.Path]::GetTempPath()) ("esprs_pyc_" + [Guid]::NewGuid().ToString("N"))
-        [System.IO.Directory]::CreateDirectory($tempPycDir) | Out-Null
-        try {
-            $idx = 0
-            foreach ($pf in $pyFiles) {
-                $idx++
-                $pycOut = Join-Path $tempPycDir ("{0}_{1}.pyc" -f $idx, $pf.BaseName)
-                $prevEap = $ErrorActionPreference
-                try {
-                    $ErrorActionPreference = "Continue"
-                    $out = & $py -B -c "import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)" $pf.FullName $pycOut 2>&1
-                    $ec = $LASTEXITCODE
-                }
-                finally {
-                    $ErrorActionPreference = $prevEap
-                }
-                if ($ec -ne 0) {
-                    throw "py_compile failed for '$($pf.FullName)' (exit $ec): $($out | Out-String)"
-                }
-            }
-        }
-        finally {
-            Remove-Item -LiteralPath $tempPycDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-
-    $passed = $script:__encPassed
-    $failed = $script:__encFailed
-    Write-Host ""
-    Write-Host ("Encoding & Syntax Summary: {0} passed, {1} failed." -f $passed, $failed) -ForegroundColor Cyan
-    if ($failed -gt 0) {
-        return 1
-    }
-    return 0
-}
+$ErrorActionPreference = 'Stop'
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Write-Warning "Run-ProgrammaticChecks.ps1 is designed to run non-elevated; running elevated is unnecessary."
+    Write-Warning 'Run-ProgrammaticChecks.ps1 is designed to run non-elevated; running elevated is unnecessary.'
 }
 
-$testsDir = $PSScriptRoot
-$repoRoot = Split-Path -Parent $testsDir
-$psExe = Join-Path $PSHOME "powershell.exe"
-$agyNode = Resolve-AgyNodeCommand
-$loaderUri = Resolve-SidecarLoaderUri
-$regTestPath = Join-Path $testsDir "Test-RegisterPlugin.ps1"
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$envResolversPath = Join-Path $repoRoot 'shared\ps\TestEnvResolvers.ps1'
+if (-not [System.IO.File]::Exists($envResolversPath)) {
+    throw "Missing shared TestEnvResolvers.ps1 at '$envResolversPath'. Run git submodule update --init --recursive."
+}
+. $envResolversPath
 
-$validSuiteNames = @("EncodingAndSyntax", "Python", "Sidecar", "Registration")
-$onlySet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($item in @($Only)) {
-    foreach ($part in ([string]$item -split ',')) {
-        if (-not [string]::IsNullOrWhiteSpace($part)) {
-            $trimmed = $part.Trim()
-            if ($validSuiteNames -notcontains $trimmed) {
-                throw "Unknown suite '$trimmed' in -Only. Valid suites: $($validSuiteNames -join ', ')."
+$allSuites = @('EncodingAndSyntax', 'Registration', 'PythonCore', 'PythonRamdisk', 'SidecarApi', 'StreamManager', 'UiApp', 'Lint')
+$aliasMap = @{
+    'Python'  = @('PythonCore', 'PythonRamdisk')
+    'Sidecar' = @('SidecarApi', 'StreamManager', 'UiApp')
+}
+
+$selectedSuites = if ($Only.Count -gt 0) {
+    $expanded = New-Object System.Collections.Generic.List[string]
+    $normOnly = @($Only | ForEach-Object { $_.Split(',') } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    foreach ($o in $normOnly) {
+        if ($aliasMap.ContainsKey($o)) {
+            foreach ($target in $aliasMap[$o]) {
+                if (-not $expanded.Contains($target)) { $expanded.Add($target) }
             }
-            [void]$onlySet.Add($trimmed)
+        }
+        elseif ($allSuites -contains $o) {
+            if (-not $expanded.Contains($o)) { $expanded.Add($o) }
+        }
+        else {
+            throw "Unknown suite '$o'. Valid suites: $($allSuites -join ', ') (aliases: Python, Sidecar)"
         }
     }
+    @($expanded.ToArray())
+}
+else {
+    $allSuites
 }
 
-$allSuites = @(
-    [pscustomobject]@{
-        Name = "EncodingAndSyntax"
-        Kind = "encoding"
-    },
-    [pscustomobject]@{
-        Name = "Python"
-        Kind = "python"
-        Path = Join-Path $testsDir "test_serial_monitor.py"
-    },
-    [pscustomobject]@{
-        Name    = "Sidecar"
-        Kind    = "mjs-glob"
-        Pattern = "*.test.mjs"
-    },
-    [pscustomobject]@{
-        Name = "Registration"
-        Kind = "ps1"
-        Path = $regTestPath
+function Invoke-CapturedProcess {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $false)][string[]]$Arguments = @(),
+        [Parameter(Mandatory = $false)][hashtable]$ExtraEnv = @{},
+        [Parameter(Mandatory = $false)][string]$WorkingDirectory = ''
+    )
+
+    $savedEnv = @{}
+    foreach ($k in $ExtraEnv.Keys) {
+        $savedEnv[$k] = [System.Environment]::GetEnvironmentVariable($k, 'Process')
+        [System.Environment]::SetEnvironmentVariable($k, [string]$ExtraEnv[$k], 'Process')
     }
-)
 
-$selectedSuites = New-Object System.Collections.Generic.List[object]
-foreach ($s in $allSuites) {
-    if ($onlySet.Count -gt 0 -and (-not $onlySet.Contains($s.Name))) {
-        continue
+    $pushed = $false
+    if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
+        Push-Location -LiteralPath $WorkingDirectory
+        $pushed = $true
     }
-    if ($s.Name -eq "Registration" -and $onlySet.Count -eq 0 -and (-not [System.IO.File]::Exists($regTestPath))) {
-        continue
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $global:LASTEXITCODE = 0
+        $out = & $FilePath @Arguments 2>&1
+        $ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
     }
-    $selectedSuites.Add($s)
+    finally {
+        $ErrorActionPreference = $prevEap
+        if ($pushed) { Pop-Location }
+        foreach ($k in $savedEnv.Keys) {
+            [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
+        }
+    }
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($line in @($out)) {
+        if ($null -ne $line) {
+            $msg = if ($line -is [System.Management.Automation.ErrorRecord]) {
+                $line.Exception.Message
+            }
+            else {
+                $line.ToString()
+            }
+            $lines.Add($msg)
+        }
+    }
+
+    return [pscustomobject]@{
+        ExitCode = $ec
+        Output   = @($lines.ToArray())
+    }
 }
 
-if ($selectedSuites.Count -eq 0) {
-    throw "No test suites matched -Only filter ($($Only -join ', '))."
+function Initialize-PythonWithPyserial {
+    $pyExe = Resolve-PythonToolCommand
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $pyExe -c 'import serial' 2>$null | Out-Null
+        $hasSerial = ($LASTEXITCODE -eq 0)
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+
+    if (-not $hasSerial -and ($CiOnly -or $env:CI -eq 'true')) {
+        Write-Host '[CI bootstrap] Installing pyserial for tests...' -ForegroundColor DarkGray
+        $pipRes = Invoke-CapturedProcess -FilePath $pyExe -Arguments @('-m', 'pip', 'install', '--quiet', 'pyserial')
+        if ($pipRes.ExitCode -ne 0) {
+            throw ("Failed installing pyserial for CI tests:`n" + ($pipRes.Output -join "`n"))
+        }
+    }
+    return $pyExe
 }
 
-$savedPsModuleCache = $env:PSModuleAnalysisCachePath
-$addedPsModuleCache = $false
-if ([string]::IsNullOrWhiteSpace($savedPsModuleCache)) {
-    $env:PSModuleAnalysisCachePath = Join-Path ([System.IO.Path]::GetTempPath()) "esprs_ps_module_analysis_cache"
-    $addedPsModuleCache = $true
+function Invoke-SingleSuite {
+    param([Parameter(Mandatory = $true)][string]$SuiteName)
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $status = 'PASS'
+    $details = ''
+    $outputLines = @()
+
+    try {
+        switch ($SuiteName) {
+            'EncodingAndSyntax' {
+                $scriptPath = Join-Path $PSScriptRoot 'Test-EncodingAndSyntax.ps1'
+                $res = Invoke-CapturedProcess -FilePath 'powershell.exe' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath)
+                $outputLines = $res.Output
+                if ($res.ExitCode -ne 0) { throw "Test-EncodingAndSyntax.ps1 exited with code $($res.ExitCode)" }
+                $details = 'Encoding, syntax, and docs hygiene passed'
+            }
+            'Registration' {
+                $scriptPath = Join-Path $PSScriptRoot 'Test-RegisterPlugin.ps1'
+                $res = Invoke-CapturedProcess -FilePath 'powershell.exe' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath)
+                $outputLines = $res.Output
+                if ($res.ExitCode -ne 0) { throw "Test-RegisterPlugin.ps1 exited with code $($res.ExitCode)" }
+                $details = 'Repo, -LinkSource, and standalone release-zip registration passed'
+            }
+            'PythonCore' {
+                $pyExe = Resolve-PythonToolCommand
+                $res = Invoke-CapturedProcess -FilePath $pyExe -Arguments @('-B', '-m', 'unittest', '-v', 'test_serial_monitor.SerialMonitorCoreTests') -WorkingDirectory $PSScriptRoot
+                $outputLines = $res.Output
+                if ($res.ExitCode -ne 0) { throw "SerialMonitorCoreTests exited with code $($res.ExitCode)" }
+                $details = 'Python core CLI/broker/lease unit tests passed'
+            }
+            'PythonRamdisk' {
+                $pyExe = Resolve-PythonToolCommand
+                $res = Invoke-CapturedProcess -FilePath $pyExe -Arguments @('-B', '-m', 'unittest', '-v', 'test_serial_monitor.SerialMonitorRamdiskTests') -WorkingDirectory $PSScriptRoot
+                $outputLines = $res.Output
+                if ($res.ExitCode -ne 0) { throw "SerialMonitorRamdiskTests exited with code $($res.ExitCode)" }
+                $details = 'Python RAMDisk, failover, and replay tests passed'
+            }
+            'SidecarApi' {
+                $nodeExe = Resolve-AgyNodeCommand -AllowSystemNodeFallback
+                $testFile = Join-Path $PSScriptRoot 'test_sidecar_api.test.mjs'
+                $args = @('--test', $testFile)
+                $extraEnv = @{}
+                if ($CiOnly) {
+                    $extraEnv['SERIAL_MONITOR_CI_ONLY'] = '1'
+                }
+                else {
+                    $loaderUri = Resolve-SidecarSdkLoaderUri -Optional
+                    if ($loaderUri) {
+                        $args = @('--import', $loaderUri, '--test', $testFile)
+                    }
+                }
+                $res = Invoke-CapturedProcess -FilePath $nodeExe -Arguments $args -ExtraEnv $extraEnv -WorkingDirectory $repoRoot
+                $outputLines = $res.Output
+                if ($res.ExitCode -ne 0) { throw "test_sidecar_api.test.mjs exited with code $($res.ExitCode)" }
+                $details = "Node ($nodeExe) API suite passed"
+            }
+            'StreamManager' {
+                $nodeExe = Resolve-AgyNodeCommand -AllowSystemNodeFallback
+                $testFile = Join-Path $PSScriptRoot 'test_stream_manager.test.mjs'
+                $args = @('--test', $testFile)
+                $extraEnv = @{}
+                if ($CiOnly) {
+                    $extraEnv['SERIAL_MONITOR_CI_ONLY'] = '1'
+                }
+                else {
+                    $loaderUri = Resolve-SidecarSdkLoaderUri -Optional
+                    if ($loaderUri) {
+                        $args = @('--import', $loaderUri, '--test', $testFile)
+                    }
+                }
+                $res = Invoke-CapturedProcess -FilePath $nodeExe -Arguments $args -ExtraEnv $extraEnv -WorkingDirectory $repoRoot
+                $outputLines = $res.Output
+                if ($res.ExitCode -ne 0) { throw "test_stream_manager.test.mjs exited with code $($res.ExitCode)" }
+                $details = "Node ($nodeExe) stream manager suite passed"
+            }
+            'UiApp' {
+                $nodeExe = Resolve-AgyNodeCommand -AllowSystemNodeFallback
+                $testFile = Join-Path $PSScriptRoot 'test_ui_app.test.mjs'
+                $res = Invoke-CapturedProcess -FilePath $nodeExe -Arguments @('--test', $testFile) -WorkingDirectory $repoRoot
+                $outputLines = $res.Output
+                if ($res.ExitCode -ne 0) { throw "test_ui_app.test.mjs exited with code $($res.ExitCode)" }
+                $details = "Node ($nodeExe) UI unit suite passed"
+            }
+            'Lint' {
+                $ran = New-Object System.Collections.Generic.List[string]
+                $skipped = New-Object System.Collections.Generic.List[string]
+
+                $psaMod = Get-Module -ListAvailable -Name 'PSScriptAnalyzer' | Select-Object -First 1
+                if ($null -ne $psaMod) {
+                    Import-Module PSScriptAnalyzer
+                    $sharedPrefix = ($repoRoot.TrimEnd('\', '/') + '\shared\').ToLowerInvariant()
+                    $distPrefix = ($repoRoot.TrimEnd('\', '/') + '\dist\').ToLowerInvariant()
+                    $psFiles = Get-ChildItem -LiteralPath $repoRoot -Recurse -File | Where-Object {
+                        $low = $_.FullName.ToLowerInvariant()
+                        ($_.Extension -in @('.ps1', '.psd1', '.psm1')) -and
+                        (-not $low.StartsWith($sharedPrefix)) -and
+                        (-not $low.StartsWith($distPrefix))
+                    }
+                    $findings = @()
+                    $settings = Join-Path $repoRoot 'shared\lint\PSScriptAnalyzerSettings.psd1'
+                    foreach ($pf in $psFiles) {
+                        $findings += Invoke-ScriptAnalyzer -Path $pf.FullName -Settings $settings
+                    }
+                    $blocking = @($findings | Where-Object { $_.Severity -in @('Error', 'Warning') })
+                    if ($blocking.Count -gt 0) {
+                        $outputLines += ($blocking | Format-Table -AutoSize | Out-String)
+                        throw "PSScriptAnalyzer reported $($blocking.Count) finding(s)"
+                    }
+                    $ran.Add('PSScriptAnalyzer')
+                }
+                else {
+                    $skipped.Add('PSScriptAnalyzer')
+                }
+
+                $eslintCmd = Get-Command 'eslint' -ErrorAction SilentlyContinue
+                if ($null -ne $eslintCmd) {
+                    $ec = Invoke-NodeEslint -ConfigPath (Join-Path $repoRoot 'eslint.config.mjs') -Targets @('.') -WorkingDirectory $repoRoot
+                    if ($ec -ne 0) {
+                        throw "eslint exited with code $ec"
+                    }
+                    $ran.Add('eslint')
+                }
+                else {
+                    $skipped.Add('eslint')
+                }
+
+                $ruffExe = Resolve-RuffCommand -Optional
+                if ($null -ne $ruffExe) {
+                    $ruffRes = Invoke-CapturedProcess -FilePath $ruffExe -Arguments @('check', '--config', 'shared\lint\ruff.toml', 'tools', 'tests') -WorkingDirectory $repoRoot
+                    if ($ruffRes.ExitCode -ne 0) {
+                        $outputLines += $ruffRes.Output
+                        throw "ruff exited with code $($ruffRes.ExitCode)"
+                    }
+                    $ran.Add('ruff')
+                }
+                else {
+                    $skipped.Add('ruff')
+                }
+
+                if ($ran.Count -eq 0 -and $CiOnly) {
+                    $status = 'SKIP'
+                    $details = 'SKIP: linters run in dedicated CI steps'
+                }
+                elseif ($ran.Count -eq 0) {
+                    $status = 'SKIP'
+                    $details = "SKIP: local linters not installed ($($skipped -join ', '))"
+                }
+                else {
+                    $skipNote = if ($skipped.Count -gt 0) { "; skipped: $($skipped -join ', ')" } else { '' }
+                    $details = "Ran: $($ran -join ', ')$skipNote"
+                }
+            }
+        }
+    }
+    catch {
+        $status = 'FAIL'
+        $details = $_.Exception.Message
+    }
+
+    $sw.Stop()
+    return [pscustomobject]@{
+        Name           = $SuiteName
+        Status         = $status
+        ElapsedSeconds = $sw.Elapsed.TotalSeconds
+        Details        = $details
+        Output         = $outputLines
+    }
 }
 
+$needsPyserial = @($selectedSuites | Where-Object { $_ -in @('PythonCore', 'PythonRamdisk', 'SidecarApi', 'StreamManager') }).Count -gt 0
+if ($needsPyserial) {
+    $resolvedPy = Initialize-PythonWithPyserial
+    if ([string]::IsNullOrWhiteSpace($env:SERIAL_MONITOR_PYTHON)) {
+        $env:SERIAL_MONITOR_PYTHON = $resolvedPy
+    }
+}
+
+$totalSw = [System.Diagnostics.Stopwatch]::StartNew()
 $results = New-Object System.Collections.Generic.List[object]
-$overallSw = [System.Diagnostics.Stopwatch]::StartNew()
-$anyFailed = $false
 
-try {
-    foreach ($suite in $selectedSuites) {
-        Write-Host ""
-        Write-Host "========================================================================" -ForegroundColor Cyan
-        Write-Host ("  Running Suite: {0}" -f $suite.Name) -ForegroundColor Cyan
-        Write-Host "========================================================================" -ForegroundColor Cyan
+$parallelEligible = @('EncodingAndSyntax', 'Registration', 'PythonCore', 'PythonRamdisk', 'SidecarApi', 'StreamManager', 'UiApp')
+$useParallel = (-not $Sequential) -and ($selectedSuites.Count -gt 1)
 
-        if ($suite.Kind -eq "mjs-glob") {
-            $matchedFiles = @(Get-ChildItem -LiteralPath $testsDir -Filter $suite.Pattern -File -ErrorAction SilentlyContinue | Sort-Object Name)
-            if ($matchedFiles.Count -eq 0) {
-                Write-Host ("[FAIL] Missing test files matching: {0}" -f (Join-Path $testsDir $suite.Pattern)) -ForegroundColor Red
-                $results.Add([pscustomobject]@{
-                    Name     = $suite.Name
-                    Status   = "MISSING"
-                    Duration = "0.00s"
-                    ExitCode = 1
-                })
-                $anyFailed = $true
-                continue
+if ($useParallel) {
+    $maxConcurrency = 4
+    $pendingQueue = New-Object 'System.Collections.Generic.Queue[string]'
+    # Schedule heaviest suites first across bounded worker slots to avoid CPU thrash
+    $priorityOrder = @('StreamManager', 'PythonCore', 'PythonRamdisk', 'SidecarApi', 'Registration', 'EncodingAndSyntax', 'UiApp')
+    $remainingSerial = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $priorityOrder) {
+        if ($selectedSuites -contains $p) {
+            $pendingQueue.Enqueue($p)
+        }
+    }
+    foreach ($s in $selectedSuites) {
+        if (($parallelEligible -contains $s) -and ($priorityOrder -notcontains $s)) {
+            $pendingQueue.Enqueue($s)
+        }
+        elseif ($parallelEligible -notcontains $s) {
+            $remainingSerial.Add($s)
+        }
+    }
+
+    $activeJobs = New-Object System.Collections.Generic.List[object]
+    $completedEntries = New-Object System.Collections.Generic.List[object]
+    $metaPrefix = '##SUITE_ELAPSED_SEC##='
+    $runnerScriptPath = $PSCommandPath
+
+    $startQueuedJob = {
+        param([string]$SuiteToRun)
+        $job = Start-Job -ScriptBlock {
+            param($RunnerPath, $SuiteName, $IsCiOnly, $MarkerPrefix)
+            $innerSw = [System.Diagnostics.Stopwatch]::StartNew()
+            & $RunnerPath -Only $SuiteName -Sequential -CiOnly:$IsCiOnly -QuietPass
+            $ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+            $innerSw.Stop()
+            Write-Output ("{0}{1:F3}" -f $MarkerPrefix, $innerSw.Elapsed.TotalSeconds)
+            if ($ec -ne 0) {
+                throw "Suite '$SuiteName' failed with exit code $ec"
+            }
+        } -ArgumentList $runnerScriptPath, $SuiteToRun, ([bool]$CiOnly), $metaPrefix
+        return [pscustomobject]@{
+            Suite = $SuiteToRun
+            Job   = $job
+            Sw    = [System.Diagnostics.Stopwatch]::StartNew()
+        }
+    }
+
+    while ($pendingQueue.Count -gt 0 -or $activeJobs.Count -gt 0) {
+        while ($pendingQueue.Count -gt 0 -and $activeJobs.Count -lt $maxConcurrency) {
+            $nextSuite = $pendingQueue.Dequeue()
+            $activeJobs.Add((& $startQueuedJob $nextSuite))
+        }
+        if ($activeJobs.Count -eq 0) { break }
+
+        $doneJob = Wait-Job -Job @($activeJobs | ForEach-Object { $_.Job }) -Any
+        $entryIdx = -1
+        for ($i = 0; $i -lt $activeJobs.Count; $i++) {
+            if ($activeJobs[$i].Job.Id -eq $doneJob.Id) {
+                $entryIdx = $i
+                break
             }
         }
-        elseif (($suite.Kind -eq "ps1" -or $suite.Kind -eq "python") -and (-not [System.IO.File]::Exists($suite.Path))) {
-            Write-Host ("[FAIL] Missing test file: {0}" -f $suite.Path) -ForegroundColor Red
-            $results.Add([pscustomobject]@{
-                Name     = $suite.Name
-                Status   = "MISSING"
-                Duration = "0.00s"
-                ExitCode = 1
-            })
-            $anyFailed = $true
-            continue
-        }
+        $entry = $activeJobs[$entryIdx]
+        $activeJobs.RemoveAt($entryIdx)
+        $entry.Sw.Stop()
 
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $exitCode = 1
-        $sawSkip = $false
-        $sawPassOrFail = $false
-        $prevEap = $ErrorActionPreference
-
+        $prevJobEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
         try {
-            if ($suite.Kind -eq "encoding") {
-                $exitCode = Invoke-EncodingAndSyntaxSuite -RepoRoot $repoRoot -AgyNode $agyNode
-            }
-            elseif ($suite.Kind -eq "python") {
-                $py = Resolve-PlatformIoPython
-                $ErrorActionPreference = "Continue"
-                $hadPrevPyDontWrite = Test-Path Env:\PYTHONDONTWRITEBYTECODE
-                $prevPyDontWrite = $env:PYTHONDONTWRITEBYTECODE
-                $env:PYTHONDONTWRITEBYTECODE = "1"
-                Push-Location -LiteralPath $repoRoot
-                try {
-                    & $py -B -m unittest -v "tests/test_serial_monitor.py" 2>&1 | ForEach-Object {
-                        if ($_ -is [System.Management.Automation.ErrorRecord]) {
-                            Write-Host $_.Exception.Message
-                        }
-                        else {
-                            Write-Host $_.ToString()
-                        }
-                    }
-                    $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
-                }
-                finally {
-                    Pop-Location
-                    if ($hadPrevPyDontWrite) {
-                        $env:PYTHONDONTWRITEBYTECODE = $prevPyDontWrite
-                    }
-                    else {
-                        Remove-Item Env:\PYTHONDONTWRITEBYTECODE -ErrorAction SilentlyContinue
-                    }
-                }
-            }
-            elseif ($suite.Kind -eq "mjs-glob") {
-                $ErrorActionPreference = "Continue"
-                $hadPrevPyDontWrite = Test-Path Env:\PYTHONDONTWRITEBYTECODE
-                $prevPyDontWrite = $env:PYTHONDONTWRITEBYTECODE
-                $env:PYTHONDONTWRITEBYTECODE = "1"
-                try {
-                    $exitCode = 0
-                    foreach ($mf in $matchedFiles) {
-                        Write-Host ("  -> {0}" -f $mf.Name) -ForegroundColor DarkCyan
-                        & $agyNode "--import=$loaderUri" --test $mf.FullName 2>&1 | ForEach-Object {
-                            if ($_ -is [System.Management.Automation.ErrorRecord]) {
-                                Write-Host $_.Exception.Message
-                            }
-                            else {
-                                Write-Host $_.ToString()
-                            }
-                        }
-                        $subExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
-                        if ($subExit -ne 0) {
-                            $exitCode = $subExit
-                        }
-                    }
-                }
-                finally {
-                    if ($hadPrevPyDontWrite) {
-                        $env:PYTHONDONTWRITEBYTECODE = $prevPyDontWrite
-                    }
-                    else {
-                        Remove-Item Env:\PYTHONDONTWRITEBYTECODE -ErrorAction SilentlyContinue
-                    }
-                }
-            }
-            elseif ($suite.Kind -eq "ps1") {
-                $ErrorActionPreference = "Continue"
-                & $psExe -NoProfile -ExecutionPolicy Bypass -File $suite.Path 2>&1 | ForEach-Object {
-                    $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_.ToString() }
-                    if ($line -match '^\[SKIP\]') { $sawSkip = $true }
-                    if ($line -match '^\[(PASS|FAIL)\]') { $sawPassOrFail = $true }
-                    Write-Host $line
-                }
-                $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
-            }
+            $jobOut = Receive-Job -Job $entry.Job 2>&1
         }
         finally {
-            $ErrorActionPreference = $prevEap
-            $sw.Stop()
+            $ErrorActionPreference = $prevJobEap
+        }
+        $failed = ($entry.Job.State -ne 'Completed')
+        Remove-Job -Job $entry.Job -Force
+
+        $measuredElapsed = $entry.Sw.Elapsed.TotalSeconds
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($item in @($jobOut)) {
+            if ($null -eq $item) { continue }
+            $txt = $item.ToString()
+            if ($txt.StartsWith($metaPrefix, [System.StringComparison]::Ordinal)) {
+                $parsed = 0.0
+                if ([double]::TryParse($txt.Substring($metaPrefix.Length), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsed)) {
+                    $measuredElapsed = $parsed
+                }
+            }
+            else {
+                $lines.Add($txt)
+            }
         }
 
-        $status = if ($exitCode -ne 0) {
-            "FAIL"
+        $status = if ($failed) { 'FAIL' } else { 'PASS' }
+        $details = if ($failed) { ($lines | Select-Object -Last 3) -join ' | ' } else { "$($entry.Suite) passed" }
+
+        if (-not $QuietPass -or $failed) {
+            Write-Host ("==> {0} [{1}]" -f $entry.Suite, $status) -ForegroundColor $(if ($failed) { 'Red' } else { 'Cyan' })
+            foreach ($ln in $lines) {
+                Write-Host $ln
+            }
         }
-        elseif ($sawSkip -and (-not $sawPassOrFail)) {
-            "SKIP"
+        $completedEntries.Add([pscustomobject]@{
+            Name           = $entry.Suite
+            Status         = $status
+            ElapsedSeconds = $measuredElapsed
+            Details        = $details
+        })
+    }
+
+    foreach ($ce in $completedEntries) {
+        $results.Add($ce)
+    }
+
+    foreach ($s in $remainingSerial) {
+        if (-not $QuietPass) {
+            Write-Host ("==> Running {0}..." -f $s) -ForegroundColor Cyan
         }
-        else {
-            "PASS"
-        }
-        if ($exitCode -ne 0) {
-            $anyFailed = $true
+        $r = Invoke-SingleSuite -SuiteName $s
+        if (-not $QuietPass -or $r.Status -eq 'FAIL') {
+            foreach ($ln in @($r.Output)) {
+                Write-Host $ln
+            }
+            if ($r.Status -eq 'FAIL') {
+                Write-Host ("  [FAIL] {0}: {1}" -f $r.Name, $r.Details) -ForegroundColor Red
+            }
         }
         $results.Add([pscustomobject]@{
-            Name     = $suite.Name
-            Status   = $status
-            Duration = ("{0:N2}s" -f $sw.Elapsed.TotalSeconds)
-            ExitCode = $exitCode
+            Name           = $r.Name
+            Status         = $r.Status
+            ElapsedSeconds = $r.ElapsedSeconds
+            Details        = $r.Details
         })
-
-        if ($status -eq "PASS") {
-            Write-Host ("==> {0}: PASS ({1:N2}s)" -f $suite.Name, $sw.Elapsed.TotalSeconds) -ForegroundColor Green
-        }
-        elseif ($status -eq "SKIP") {
-            Write-Host ("==> {0}: SKIP ({1:N2}s)" -f $suite.Name, $sw.Elapsed.TotalSeconds) -ForegroundColor Yellow
-        }
-        else {
-            Write-Host ("==> {0}: FAIL (exit {1}, {2:N2}s)" -f $suite.Name, $exitCode, $sw.Elapsed.TotalSeconds) -ForegroundColor Red
-        }
-    }
-
-    $overallSw.Stop()
-}
-finally {
-    if ($addedPsModuleCache) {
-        Remove-Item Env:\PSModuleAnalysisCachePath -ErrorAction SilentlyContinue
-    }
-    elseif ($null -ne $savedPsModuleCache) {
-        $env:PSModuleAnalysisCachePath = $savedPsModuleCache
     }
 }
+else {
+    foreach ($s in $selectedSuites) {
+        if (-not $QuietPass) {
+            Write-Host ("==> Running {0}..." -f $s) -ForegroundColor Cyan
+        }
+        $r = Invoke-SingleSuite -SuiteName $s
+        if (-not $QuietPass -or $r.Status -eq 'FAIL') {
+            foreach ($ln in @($r.Output)) {
+                Write-Host $ln
+            }
+            if ($r.Status -eq 'FAIL') {
+                Write-Host ("  [FAIL] {0}: {1}" -f $r.Name, $r.Details) -ForegroundColor Red
+            }
+        }
+        $results.Add([pscustomobject]@{
+            Name           = $r.Name
+            Status         = $r.Status
+            ElapsedSeconds = $r.ElapsedSeconds
+            Details        = $r.Details
+        })
+    }
+}
 
-Write-Host ""
-Write-Host "========================================================================" -ForegroundColor Cyan
-Write-Host ("  Programmatic Checks Summary (Total: {0:N2}s)" -f $overallSw.Elapsed.TotalSeconds) -ForegroundColor Cyan
-Write-Host "========================================================================" -ForegroundColor Cyan
-$results | Format-Table -AutoSize Name, Status, Duration, ExitCode | Out-String | Write-Host
+$totalSw.Stop()
+$summary = Write-PerfBudgetSummary `
+    -Results @($results.ToArray()) `
+    -TotalElapsedSeconds $totalSw.Elapsed.TotalSeconds `
+    -JsonReport $JsonReport `
+    -QuietPass:$QuietPass
 
-if ($anyFailed) {
+if ($summary.TotalFailed -gt 0) {
     exit 1
 }
 exit 0

@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import suppress
 
 from .paths import (
     DEFAULT_BAUD,
@@ -55,7 +56,7 @@ class FileLock:
                     return
                 except OSError:
                     if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Timed out waiting for lock '{self.path}'")
+                        raise TimeoutError(f"Timed out waiting for lock '{self.path}'") from None
                     time.sleep(self.poll_interval)
         except Exception:
             os.close(fd)
@@ -75,7 +76,7 @@ class FileLock:
             except OSError:
                 pass
 
-    def __enter__(self) -> "FileLock":
+    def __enter__(self) -> FileLock:
         self.acquire()
         return self
 
@@ -84,12 +85,10 @@ class FileLock:
 
 
 def enable_tcp_keepalive(sock: socket.socket, idle_ms: int = 10_000, interval_ms: int = 3_000) -> None:
-    try:
+    with suppress(Exception):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         if hasattr(socket, "SIO_KEEPALIVE_VALS"):
             sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, idle_ms, interval_ms))
-    except Exception:
-        pass
 
 
 def read_json_line(conn: socket.socket, allow_eof_line: bool = False) -> dict | None:
@@ -124,7 +123,7 @@ def remove_state_file_if_owned(state_path: str | None, expected_pid: object, exp
     exp_ft = normalize_start_ft(expected_start_ft)
 
     try:
-        with open(state_path, "r", encoding="utf-8-sig") as fh:
+        with open(state_path, encoding="utf-8-sig") as fh:
             cur = json.load(fh)
     except (FileNotFoundError, json.JSONDecodeError, ValueError, OSError):
         return False
@@ -152,7 +151,7 @@ def _cleanup_stale_state_file(fpath: str, info: dict | None = None) -> None:
 
     # Only unlink when `fpath` is genuinely corrupt JSON, non-dict, or missing required fields
     try:
-        with open(fpath, "r", encoding="utf-8-sig") as fh:
+        with open(fpath, encoding="utf-8-sig") as fh:
             cur = json.load(fh)
         if isinstance(cur, dict) and "pid" in cur and cur.get("ctrl_host") and cur.get("ctrl_port"):
             return
@@ -179,7 +178,7 @@ def list_active_monitors(cleanup_stale: bool = True) -> list[dict]:
         fpath = os.path.join(runtime_dir, name)
         info = None
         try:
-            with open(fpath, "r", encoding="utf-8-sig") as fh:
+            with open(fpath, encoding="utf-8-sig") as fh:
                 info = json.load(fh)
             if not isinstance(info, dict):
                 if cleanup_stale:
@@ -192,7 +191,7 @@ def list_active_monitors(cleanup_stale: bool = True) -> list[dict]:
         except OSError:
             continue
 
-        try:
+        with suppress(Exception):
             resp = send_ctrl_request(info["ctrl_host"], int(info["ctrl_port"]), {"cmd": "ping"}, timeout=0.35)
             if resp.get("ok"):
                 info.update(resp)
@@ -200,8 +199,6 @@ def list_active_monitors(cleanup_stale: bool = True) -> list[dict]:
                 info["unresponsive"] = False
                 active.append(info)
                 continue
-        except Exception:
-            pass
 
         # Ping failed/timed out: preserve state if the verified (pid, startFileTimeUtc) process is still alive
         pid = info.get("pid")
@@ -229,10 +226,8 @@ def stop_monitor_entry(mon: dict) -> bool:
     ram_lock_file = mon.get("ram_lock_file")
 
     if not mon.get("unresponsive") and ctrl_host and ctrl_port:
-        try:
+        with suppress(Exception):
             send_ctrl_request(ctrl_host, int(ctrl_port), {"cmd": "stop"}, timeout=1.5)
-        except Exception:
-            pass
         deadline = time.monotonic() + 1.5
         while time.monotonic() < deadline:
             if not is_verified_process_alive(pid, start_ft):
@@ -329,7 +324,7 @@ def ensure_broker(
         CREATE_NO_WINDOW = 0x08000000
         creationflags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
 
-        subprocess.Popen(
+        subprocess.Popen(  # noqa: S603
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -370,7 +365,7 @@ class UploadPortLease:
         self._lease_sock: socket.socket | None = None
         self.broker_active = False
 
-    def acquire(self) -> "UploadPortLease":
+    def acquire(self) -> UploadPortLease:
         if not self.port_spec:
             return self
         key = canonical_target_key(self.port_spec)
@@ -385,7 +380,7 @@ class UploadPortLease:
                 last_os_err: OSError | None = None
                 for attempt in range(4):
                     try:
-                        with open(sf, "r", encoding="utf-8-sig") as fh:
+                        with open(sf, encoding="utf-8-sig") as fh:
                             info = json.load(fh)
                         last_os_err = None
                         break
@@ -427,19 +422,15 @@ class UploadPortLease:
                     resp = read_json_line(sock, allow_eof_line=True) or {}
                 except Exception as exc:
                     if sock is not None:
-                        try:
+                        with suppress(Exception):
                             sock.close()
-                        except Exception:
-                            pass
                     raise RuntimeError(
                         f"Active serial monitor broker (pid={pid}) holds {key}, but lease_port failed: {exc}"
                     ) from exc
 
                 if not resp.get("ok"):
-                    try:
+                    with suppress(Exception):
                         sock.close()
-                    except Exception:
-                        pass
                     detail = resp.get("error") or resp
                     raise RuntimeError(
                         f"Active serial monitor broker (pid={pid}) holds {key}, but lease_port failed: {detail}"
@@ -455,17 +446,12 @@ class UploadPortLease:
         if self._lease_sock is not None:
             sock = self._lease_sock
             self._lease_sock = None
-            try:
+            with suppress(Exception):
                 sock.settimeout(3.0)
                 sock.sendall((json.dumps({"cmd": "release_port", "reset": reset}) + "\n").encode("utf-8"))
                 sock.recv(1024)
-            except Exception:
-                pass
-            finally:
-                try:
-                    sock.close()
-                except Exception:
-                    pass
+            with suppress(Exception):
+                sock.close()
         if self._file_lock is not None:
             self._file_lock.release()
             self._file_lock = None

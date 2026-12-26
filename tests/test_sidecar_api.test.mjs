@@ -38,6 +38,7 @@ import { BrokerStreamManager } from '../sidecars/monitor/streamManager.mjs';
 import * as uiApiMod from '../sidecars/monitor/uiApi.mjs';
 import { buildMergedTargets, renderIndexHtml } from '../sidecars/monitor/uiApi.mjs';
 import { createSidecarApp, startSidecar } from '../sidecars/monitor/main.mjs';
+import { MockResponse, createLoopbackMockSidecarApp, getCiSidecarOverrides } from './helpers/mock_sidecar.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..');
@@ -680,10 +681,12 @@ test('main.mjs & uiApi.mjs: startSidecar DI, /, /styles.css, /app.js Cache-Contr
     const customStore = createStateStore(customStateFile);
     const customMgr = new BrokerStreamManager({ knownClientTtlMs: 500 });
 
-    const app = await createSidecarApp({ webPort: 0, uiToken: 'test-create-app' });
+    const ciOverrides = getCiSidecarOverrides();
+    const app = await createSidecarApp({ ...ciOverrides, webPort: 0, uiToken: 'test-create-app' });
     assert.ok(app && typeof app.api === 'function');
 
     handle = await startSidecar({
+      ...ciOverrides,
       webPort: 0,
       uiToken: 'test-tok',
       stateStore: customStore,
@@ -711,6 +714,9 @@ test('main.mjs & uiApi.mjs: startSidecar DI, /, /styles.css, /app.js Cache-Contr
       [cssMatch[1], /^text\/css\b/i],
       ['/app.js', /^application\/javascript\b/i],
       [jsMatch[1], /^application\/javascript\b/i],
+      ['/ui/api.js', /^application\/javascript\b/i],
+      ['/ui/armControls.js', /^application\/javascript\b/i],
+      ['/shared/ui/twoClickArm.js', /^application\/javascript\b/i],
     ]) {
       const resAsset = await fetch(`${baseUrl}${assetPath}`);
       assert.equal(resAsset.status, 200);
@@ -808,7 +814,7 @@ test('targets.mjs & POST /api/detach: validates/normalizes targets, omits backen
   try {
     process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    handle = await startSidecar({ webPort: 0, uiToken: 'detach-tok' });
+    handle = await startSidecar({ ...getCiSidecarOverrides(), webPort: 0, uiToken: 'detach-tok' });
     const baseUrl = `http://127.0.0.1:${handle.webPort}`;
 
     const det1 = await fetch(`${baseUrl}/api/detach`, {
@@ -839,7 +845,7 @@ test('targets.mjs & POST /api/detach: validates/normalizes targets, omits backen
   }
 });
 
-test('GET /api/targets returns saved target set membership and POST /api/targets/sort persists sort config without sorting backend', async () => {
+test('POST /api/targets returns saved target set membership and POST /api/targets/sort persists sort config without sorting backend', async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -848,11 +854,15 @@ test('GET /api/targets returns saved target set membership and POST /api/targets
   try {
     process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    handle = await startSidecar({ webPort: 0, uiToken: 'sort-tok' });
+    handle = await startSidecar({ ...getCiSidecarOverrides(), webPort: 0, uiToken: 'sort-tok' });
     const baseUrl = `http://127.0.0.1:${handle.webPort}`;
     const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': 'sort-tok' };
 
-    const initialRes = await fetch(`${baseUrl}/api/targets`, { headers: { 'x-sidecar-token': 'sort-tok' } });
+    const initialRes = await fetch(`${baseUrl}/api/targets`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
     assert.equal(initialRes.status, 200);
     const initialJson = await initialRes.json();
     assert.equal(initialJson.sortBy, 'endpoint');
@@ -869,7 +879,9 @@ test('GET /api/targets returns saved target set membership and POST /api/targets
       body: JSON.stringify({ host: '192.168.56.40', port: 3030, baud: 74880, nickname: 'Zulu' }),
     });
 
-    const epJson = await (await fetch(`${baseUrl}/api/targets`, { headers: { 'x-sidecar-token': 'sort-tok' } })).json();
+    const epJson = await (
+      await fetch(`${baseUrl}/api/targets`, { method: 'POST', headers, body: JSON.stringify({}) })
+    ).json();
     assert.deepEqual(
       new Set(epJson.targets.map((t) => t.displayEndpoint)),
       new Set(['192.168.56.40:3030', '192.168.56.40:3040'])
@@ -881,6 +893,10 @@ test('GET /api/targets returns saved target set membership and POST /api/targets
       body: JSON.stringify({ sortBy: 'active' }),
     });
     assert.equal(badBy.status, 400);
+    const badByJson = await badBy.json();
+    assert.equal(badByJson.ok, false);
+    assert.equal(typeof badByJson.error, 'string');
+    assert.equal(typeof badByJson.code, 'string');
 
     const badDir = await fetch(`${baseUrl}/api/targets/sort`, {
       method: 'POST',
@@ -900,7 +916,9 @@ test('GET /api/targets returns saved target set membership and POST /api/targets
     assert.equal(nickJson.sortDir, 'asc');
     assert.equal(nickJson.targets, undefined);
 
-    const nickTargetsJson = await (await fetch(`${baseUrl}/api/targets`, { headers: { 'x-sidecar-token': 'sort-tok' } })).json();
+    const nickTargetsJson = await (
+      await fetch(`${baseUrl}/api/targets`, { method: 'POST', headers, body: JSON.stringify({}) })
+    ).json();
     assert.equal(nickTargetsJson.sortBy, 'nickname');
     assert.equal(nickTargetsJson.sortDir, 'asc');
     assert.deepEqual(
@@ -960,7 +978,7 @@ test('uiApi & stateStore: unread preservation on sort/save/delete, rename create
       timeout: 15_000,
     });
 
-    handle = await startSidecar({ webPort: 0, uiToken: 'p1-tok' });
+    handle = await startSidecar({ ...getCiSidecarOverrides(), webPort: 0, uiToken: 'p1-tok' });
     const baseUrl = `http://127.0.0.1:${handle.webPort}`;
     const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': 'p1-tok' };
 
@@ -1020,10 +1038,15 @@ test('uiApi & stateStore: unread preservation on sort/save/delete, rename create
       headers,
       body: JSON.stringify({ targetKey: key, clientId }),
     });
-    const streamDetached = await (await fetch(`${baseUrl}/api/stream?targetKey=${encodeURIComponent(key)}&clientId=other&waitMs=0`, {
-      headers: { 'x-sidecar-token': 'p1-tok' },
-    })).json();
+    const streamDetached = await (
+      await fetch(`${baseUrl}/api/stream`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ targetKey: key, clientId: 'other', waitMs: 0 }),
+      })
+    ).json();
     assert.equal(streamDetached.streamState, 'detached');
+    assert.ok(Array.isArray(streamDetached.targets), 'POST /api/stream must include live targets list');
     assertCamelBroker(streamDetached.broker, '/api/stream');
 
     // Per-instance createStateStore preserves createdAt on rename, clears explicit empty nickname, and has zero singleton bleed
@@ -1076,6 +1099,10 @@ test('uiApi & stateStore: unread preservation on sort/save/delete, rename create
     ]) {
       const badConn = await fetch(`${baseUrl}/api/connect`, { method: 'POST', headers, body: JSON.stringify(badBody) });
       assert.equal(badConn.status, 400, `/api/connect must return 400 for ${JSON.stringify(badBody)}`);
+      const badConnJson = await badConn.json();
+      assert.equal(badConnJson.ok, false);
+      assert.equal(typeof badConnJson.error, 'string');
+      assert.equal(typeof badConnJson.code, 'string');
       const badSave = await fetch(`${baseUrl}/api/targets/save`, { method: 'POST', headers, body: JSON.stringify(badBody) });
       assert.equal(badSave.status, 400, `/api/targets/save must return 400 for ${JSON.stringify(badBody)}`);
     }
@@ -1106,6 +1133,116 @@ test('uiApi & stateStore: unread preservation on sort/save/delete, rename create
     }
     for (const s of mockSockets) s.destroy();
     await new Promise((r) => mockSrv.close(r));
+    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
+    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Zero JSON GET routes: /api/targets and /api/stream require POST + token; 405 on GET; 401 unauthenticated', async () => {
+  const { root, appData } = createTempEnv();
+  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  let handle = null;
+
+  try {
+    process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
+    delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    handle = await startSidecar({
+      SidecarApp: createLoopbackMockSidecarApp(),
+      Response: MockResponse,
+      webPort: 0,
+      uiToken: 'sec-tok',
+    });
+    const baseUrl = `http://127.0.0.1:${handle.webPort}`;
+
+    // Static assets remain accessible over GET
+    assert.equal((await fetch(`${baseUrl}/`)).status, 200);
+    assert.equal((await fetch(`${baseUrl}/shared/ui/twoClickArm.js`)).status, 200);
+
+    // Every /api/* route must reject GET with 405 (and/or 401 when unauthenticated)
+    for (const apiPath of ['/api/targets', '/api/stream', '/api/connect', '/api/targets/save', '/api/targets/sort']) {
+      const getUnauth = await fetch(`${baseUrl}${apiPath}`);
+      assert.ok(getUnauth.status === 401 || getUnauth.status === 405, `GET ${apiPath} must be 401/405, got ${getUnauth.status}`);
+      const getAuth = await fetch(`${baseUrl}${apiPath}`, { headers: { 'x-sidecar-token': 'sec-tok' } });
+      assert.equal(getAuth.status, 405, `Authenticated GET ${apiPath} must return 405`);
+      const errJson = await getAuth.json();
+      assert.equal(errJson.ok, false);
+      assert.equal(errJson.code, 'METHOD_NOT_ALLOWED');
+
+      const postUnauth = await fetch(`${baseUrl}${apiPath}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(postUnauth.status, 401, `Unauthenticated POST ${apiPath} must return 401`);
+
+      const postBadTok = await fetch(`${baseUrl}${apiPath}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'wrong-tok' },
+        body: '{}',
+      });
+      assert.equal(postBadTok.status, 401, `Invalid-token POST ${apiPath} must return 401`);
+    }
+
+    const targetsPost = await fetch(`${baseUrl}/api/targets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'sec-tok' },
+      body: JSON.stringify({ clientId: 'c1' }),
+    });
+    assert.equal(targetsPost.status, 200);
+    assert.equal((await targetsPost.json()).ok, true);
+
+    const streamMissingKey = await fetch(`${baseUrl}/api/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'sec-tok' },
+      body: JSON.stringify({ clientId: 'c1' }),
+    });
+    assert.equal(streamMissingKey.status, 400);
+    const missingErr = await streamMissingKey.json();
+    assert.equal(missingErr.ok, false);
+    assert.equal(missingErr.code, 'MISSING_TARGET_KEY');
+  } finally {
+    if (handle) await handle.close();
+    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
+    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('paths.mjs and tools/_serial_monitor/paths.py resolve identical sidecar data directories', async () => {
+  const { root, appData } = createTempEnv();
+  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const py = await discoverPythonExecutable();
+
+  try {
+    const queryPy = (env) =>
+      execFileSync(
+        py,
+        ['-B', '-c', 'import json, sys; sys.path.insert(0, sys.argv[1]); from _serial_monitor import paths; print(json.dumps({"app": paths.resolve_app_data_dir(), "data": paths.resolve_data_dir()}))', TOOLS_DIR],
+        { env, windowsHide: true, encoding: 'utf-8' }
+      ).trim();
+
+    // Case 1: ANTIGRAVITY_APP_DATA_DIR set
+    process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
+    delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    const pyCase1 = JSON.parse(queryPy({ ...process.env }));
+    assert.equal(resolveAppDataDir().toLowerCase(), pyCase1.app.toLowerCase());
+    assert.equal(resolveDataDir().toLowerCase(), pyCase1.data.toLowerCase());
+
+    // Case 2: Own ANTIGRAVITY_EXECUTABLE_DATA_DIR set while ANTIGRAVITY_APP_DATA_DIR unset
+    const ownApp = join(root, 'exec_derived_app');
+    const ownExecData = join(ownApp, 'sidecar_data', 'serial-monitor', 'monitor', 'data');
+    delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = ownExecData;
+    const pyCase2 = JSON.parse(queryPy({ ...process.env }));
+    assert.equal(resolveDataDir().toLowerCase(), pyCase2.data.toLowerCase());
+  } finally {
     if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
     else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
     if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
