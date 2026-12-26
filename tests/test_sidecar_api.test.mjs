@@ -1242,6 +1242,14 @@ test('paths.mjs and tools/_serial_monitor/paths.py resolve identical sidecar dat
     process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = ownExecData;
     const pyCase2 = JSON.parse(queryPy({ ...process.env }));
     assert.equal(resolveDataDir().toLowerCase(), pyCase2.data.toLowerCase());
+
+    // Case 3: Custom non-foreign ANTIGRAVITY_EXECUTABLE_DATA_DIR (e.g. CustomMonitorExe)
+    const customExecDir = join(root, 'CustomMonitorExe');
+    process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = customExecDir;
+    const pyCase3 = JSON.parse(queryPy({ ...process.env }));
+    assert.equal(resolveDataDir().toLowerCase(), customExecDir.toLowerCase());
+    assert.equal(resolveDataDir().toLowerCase(), pyCase3.data.toLowerCase());
   } finally {
     if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
     else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;

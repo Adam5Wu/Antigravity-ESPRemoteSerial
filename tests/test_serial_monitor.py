@@ -477,24 +477,27 @@ class SerialMonitorCoreTests(_SerialMonitorTestBase):
     # ------------------------------------------------------------------
 
     def test_cross_plugin_executable_data_dir_ignored_by_cli(self) -> None:
-        other_dir = os.path.join(self.tmp_root, "other_plugin_exec_data")
-        env = self._sub_env(ANTIGRAVITY_EXECUTABLE_DATA_DIR=other_dir)
         code = (
             "import sys; sys.path.insert(0, sys.argv[1]); from _serial_monitor import paths; "
             "print(paths.resolve_data_dir()); print(paths.resolve_runtime_dir())"
         )
-        res = subprocess.run(  # noqa: S603
-            [sys.executable, "-B", "-c", code, TOOLS_DIR],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        lines = [ln.strip() for ln in res.stdout.strip().splitlines()]
         expected_data = os.path.join(self.app_data, "sidecar_data", "serial-monitor", "monitor", "data")
-        self.assertEqual(os.path.normcase(lines[0]), os.path.normcase(expected_data))
-        self.assertEqual(os.path.normcase(lines[1]), os.path.normcase(os.path.join(expected_data, "runtime")))
-        self.assertFalse(os.path.exists(other_dir))
+        for foreign_dir in (
+            os.path.join(self.tmp_root, "sidecar_data", "cached-ram-build", "manager", "data"),
+            os.path.join(self.tmp_root, "sidecar_data", "zw-apps-scanner", "scanner", "data"),
+        ):
+            env = self._sub_env(ANTIGRAVITY_EXECUTABLE_DATA_DIR=foreign_dir)
+            res = subprocess.run(  # noqa: S603
+                [sys.executable, "-B", "-c", code, TOOLS_DIR],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            lines = [ln.strip() for ln in res.stdout.strip().splitlines()]
+            self.assertEqual(os.path.normcase(lines[0]), os.path.normcase(expected_data))
+            self.assertEqual(os.path.normcase(lines[1]), os.path.normcase(os.path.join(expected_data, "runtime")))
+            self.assertFalse(os.path.exists(foreign_dir))
 
         # Own sidecar ANTIGRAVITY_EXECUTABLE_DATA_DIR (when ANTIGRAVITY_APP_DATA_DIR is unset)
         # must resolve identically to paths.mjs while still ignoring foreign dirs above.
@@ -512,6 +515,24 @@ class SerialMonitorCoreTests(_SerialMonitorTestBase):
         own_lines = [ln.strip() for ln in own_res.stdout.strip().splitlines()]
         self.assertEqual(os.path.normcase(own_lines[0]), os.path.normcase(own_exec_data))
         self.assertEqual(os.path.normcase(own_lines[1]), os.path.normcase(os.path.join(own_exec_data, "runtime")))
+
+        # Custom non-foreign ANTIGRAVITY_EXECUTABLE_DATA_DIR (e.g. CustomMonitorExe)
+        # must be honored identically to paths.mjs whether ANTIGRAVITY_APP_DATA_DIR is set or unset.
+        custom_exec_dir = os.path.join(self.tmp_root, "CustomMonitorExe")
+        for include_app_data in (True, False):
+            custom_env = self._sub_env(ANTIGRAVITY_EXECUTABLE_DATA_DIR=custom_exec_dir)
+            if not include_app_data:
+                custom_env.pop("ANTIGRAVITY_APP_DATA_DIR", None)
+            custom_res = subprocess.run(  # noqa: S603
+                [sys.executable, "-B", "-c", code, TOOLS_DIR],
+                env=custom_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            custom_lines = [ln.strip() for ln in custom_res.stdout.strip().splitlines()]
+            self.assertEqual(os.path.normcase(custom_lines[0]), os.path.normcase(custom_exec_dir))
+            self.assertEqual(os.path.normcase(custom_lines[1]), os.path.normcase(os.path.join(custom_exec_dir, "runtime")))
 
     def test_redirected_temp_split_brain_regression(self) -> None:
         srv = MockTcpSerialServer()

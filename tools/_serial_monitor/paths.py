@@ -50,6 +50,17 @@ FACADE_SCRIPT_PATH = os.path.abspath(
 )
 
 
+_SIDECAR_DATA_PLUGIN_RE = re.compile(r"(?:^|[\\/])sidecar_data[\\/]([^\\/]+)(?:[\\/]|$)", re.IGNORECASE)
+
+
+def _is_foreign_exec_data_dir(exe_dir: str) -> bool:
+    if not exe_dir:
+        return False
+    norm = os.path.abspath(exe_dir).rstrip("\\/")
+    match = _SIDECAR_DATA_PLUGIN_RE.search(norm)
+    return bool(match and match.group(1).lower() != "serial-monitor")
+
+
 def resolve_app_data_dir() -> str:
     env_val = (os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip()
     if env_val:
@@ -66,15 +77,14 @@ def resolve_app_data_dir() -> str:
 
 
 def resolve_data_dir() -> str:
-    # Resolve own sidecar data dir from ANTIGRAVITY_APP_DATA_DIR (or own serial-monitor executable dir),
-    # ignoring foreign plugins' ANTIGRAVITY_EXECUTABLE_DATA_DIR to prevent cross-plugin IPC split-brain.
-    return str(
-        resolve_own_sidecar_data_dir(
-            "serial-monitor",
-            "monitor",
-            env={"ANTIGRAVITY_APP_DATA_DIR": resolve_app_data_dir()},
-        )
-    )
+    # Honor non-foreign ANTIGRAVITY_EXECUTABLE_DATA_DIR (such as custom executable data dir or own
+    # serial-monitor dir) identically to paths.mjs, while ignoring foreign sidecar_data/<other-plugin>
+    # dirs to prevent cross-plugin IPC split-brain.
+    exe_dir = (os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR") or "").strip()
+    child_env: dict[str, str] = {"ANTIGRAVITY_APP_DATA_DIR": resolve_app_data_dir()}
+    if exe_dir and not _is_foreign_exec_data_dir(exe_dir):
+        child_env["ANTIGRAVITY_EXECUTABLE_DATA_DIR"] = exe_dir
+    return str(resolve_own_sidecar_data_dir("serial-monitor", "monitor", env=child_env))
 
 
 def resolve_runtime_dir() -> str:

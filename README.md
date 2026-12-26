@@ -83,7 +83,7 @@ pio run --disable-auto-clean -t upload --upload-port "rfc2217://<host>:<port>?ig
 ## Configuration / Env Vars
 
 - **`ANTIGRAVITY_APP_DATA_DIR`**: Base Antigravity data directory (defaults to `~/.gemini/antigravity` when unset). Sidecar state, bookmarks, runtime locks, and disk logs resolve under `<ANTIGRAVITY_APP_DATA_DIR>/sidecar_data/serial-monitor/monitor/data`.
-- **`CACHED_RAM_BUILD_DATA_DIR`**: Overrides the `Antigravity-CachedRAMBuild` data directory queried for RAMDisk log placement (defaults to `<ANTIGRAVITY_APP_DATA_DIR>/sidecar_data/cached-ram-build/ramdisk/data`). Unrelated plugin data-dir variables never redirect this lookup, and absent or dormant RAMDisk setups fall back silently to disk logs.
+- **`CACHED_RAM_BUILD_DATA_DIR`**: Overrides the `Antigravity-CachedRAMBuild` data directory queried for RAMDisk log placement (defaults to `<ANTIGRAVITY_APP_DATA_DIR>/sidecar_data/cached-ram-build/manager/data`). Unrelated plugin data-dir variables never redirect this lookup, and absent or dormant RAMDisk setups fall back silently to disk logs.
 - **`SERIAL_MONITOR_PYTHON`**: Overrides automatic PlatformIO/uv/pipx Python interpreter discovery for the Node sidecar and test runner.
 - **`SERIAL_MONITOR_SCRIPT`**: Optional override for the sidecar when spawning `serial_monitor.py`; stripped from the installed sidecar manifest by `Register-Plugin.ps1` copy mode and left explicit when developers configure custom script locations. Diagnostic PID probes and upload leases ignore overrides and always resolve the bundled `tools/serial_monitor.py`.
 - **`AGY_SERIAL_PORT`**: Default `--port` URL/COM target for CLI commands when `--port` is omitted.

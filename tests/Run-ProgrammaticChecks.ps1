@@ -43,7 +43,7 @@ $aliasMap = @{
     'Sidecar' = @('SidecarApi', 'StreamManager', 'UiApp')
 }
 
-$selectedSuites = if ($Only.Count -gt 0) {
+[string[]]$selectedSuites = if (@($Only).Count -gt 0) {
     $expanded = New-Object System.Collections.Generic.List[string]
     $normOnly = @($Only | ForEach-Object { $_.Split(',') } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     foreach ($o in $normOnly) {
@@ -323,7 +323,7 @@ $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
 $results = New-Object System.Collections.Generic.List[object]
 
 $parallelEligible = @('EncodingAndSyntax', 'Registration', 'PythonCore', 'PythonRamdisk', 'SidecarApi', 'StreamManager', 'UiApp')
-$useParallel = (-not $Sequential) -and ($selectedSuites.Count -gt 1)
+$useParallel = (-not $Sequential) -and (@($selectedSuites).Count -gt 1)
 
 if ($useParallel) {
     $maxConcurrency = 4
