@@ -235,6 +235,7 @@ export function createRenderer({
         const unreadCount = !isSelected && t.active ? Math.max(0, Number(t.unreadCount || 0)) : 0;
 
         const chip = h('div', `target-chip${isSelected ? ' selected' : ''}${isPinned ? ' pinned' : ''}`);
+        chip.setAttribute('data-target-key', t.targetKey);
         chip.setAttribute('role', 'tab');
         chip.setAttribute('tabindex', '0');
         chip.setAttribute('aria-selected', isSelected ? 'true' : 'false');
