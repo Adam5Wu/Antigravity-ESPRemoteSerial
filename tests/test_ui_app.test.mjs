@@ -4,12 +4,18 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 import { createAppSandbox, makeElement } from './helpers/app_harness.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..');
 
-test('UI modules and styles.css contain storage tier telemetry, meta-warn failover, and unresponsive controls', () => {
+registerOrderedTests(
+  test,
+  [
+    {
+      name: 'UI modules and styles.css contain storage tier telemetry, meta-warn failover, and unresponsive controls',
+      fn: () => {
   const uiDir = join(REPO_ROOT, 'sidecars', 'monitor');
   const uiSources = [
     'app.js',
@@ -39,9 +45,11 @@ test('UI modules and styles.css contain storage tier telemetry, meta-warn failov
   assert.match(stylesCss, /\.status-pill\.state-unresponsive\b/);
   assert.equal(/Option 3|Option B|matches Antigravity-CachedRAMBuild/i.test(stylesCss), false);
   assert.equal(/\.chip-dot\.leased,\s*\.chip-dot\.paused\s*\{\s*background:/.test(stylesCss), false);
-});
-
-test('app.js client sorter: IPv4 numeric octet order, group order, nickname asc/desc + tie-breaking, and antisymmetry', async () => {
+      },
+    },
+    {
+      name: 'app.js client sorter: IPv4 numeric octet order, group order, nickname asc/desc + tie-breaking, and antisymmetry',
+      fn: async () => {
   const appJsCode = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
 
   const sample = [
@@ -174,9 +182,11 @@ test('app.js client sorter: IPv4 numeric octet order, group order, nickname asc/
   } finally {
     cleanup();
   }
-});
-
-test('app.js recovers from stopped state on refreshTargets when external streaming or unresponsive broker starts', async () => {
+      },
+    },
+    {
+      name: 'app.js recovers from stopped state on refreshTargets when external streaming or unresponsive broker starts',
+      fn: async () => {
   const appJsCode = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
   const key = 'rfc2217://127.0.0.1:3030';
 
@@ -331,9 +341,11 @@ test('app.js recovers from stopped state on refreshTargets when external streami
   } finally {
     cleanup();
   }
-});
-
-test('app.js preserves target chip order when attaching/switching and persists sort control changes', async () => {
+      },
+    },
+    {
+      name: 'app.js preserves target chip order when attaching/switching and persists sort control changes',
+      fn: async () => {
   const appJsCode = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
   const key1 = 'rfc2217://192.168.56.40:3030';
   const key2 = 'rfc2217://192.168.56.40:3040';
@@ -450,9 +462,11 @@ test('app.js preserves target chip order when attaching/switching and persists s
   } finally {
     cleanup();
   }
-});
-
-test('app.js renders pinned tabs, unread counter pills (1..99, 99+), handles pin toggle, and detaches all on hide', async () => {
+      },
+    },
+    {
+      name: 'app.js renders pinned tabs, unread counter pills (1..99, 99+), handles pin toggle, and detaches all on hide',
+      fn: async () => {
   const appJsCode = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
   const key1 = 'rfc2217://192.168.56.40:3030';
   const key2 = 'rfc2217://192.168.56.40:3040';
@@ -663,9 +677,11 @@ test('app.js renders pinned tabs, unread counter pills (1..99, 99+), handles pin
   } finally {
     cleanup();
   }
-});
-
-test('app.js unresponsive chip detach, togglePinTarget race, closure clientId on save/delete, and 2-click control independence', async () => {
+      },
+    },
+    {
+      name: 'app.js unresponsive chip detach, togglePinTarget race, closure clientId on save/delete, and 2-click control independence',
+      fn: async () => {
   const appJsCode = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
   const keyOk = 'rfc2217://192.168.56.40:3030';
   const keyUnresp = 'rfc2217://192.168.56.40:3040';
@@ -898,9 +914,11 @@ test('app.js unresponsive chip detach, togglePinTarget race, closure clientId on
   } finally {
     cleanup();
   }
-});
-
-test('Phase 3: incremental filterMatchCount/filterTotalPool, MAX_CLIENT_LINES eviction, scrolledUnreadCount, and applyAttachedSnapshot', async () => {
+      },
+    },
+    {
+      name: 'Phase 3: incremental filterMatchCount/filterTotalPool, MAX_CLIENT_LINES eviction, scrolledUnreadCount, and applyAttachedSnapshot',
+      fn: async () => {
   const appJsCode = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
   const key = 'rfc2217://192.168.56.40:3030';
   const targets = [
@@ -1052,9 +1070,11 @@ test('Phase 3: incremental filterMatchCount/filterTotalPool, MAX_CLIENT_LINES ev
   } finally {
     cleanup();
   }
-});
-
-test('UI uses POST for /api/targets and /api/stream and folds targets updates from /api/stream', async () => {
+      },
+    },
+    {
+      name: 'UI uses POST for /api/targets and /api/stream and folds targets updates from /api/stream',
+      fn: async () => {
   const key = 'rfc2217://192.168.56.40:3030';
   const baseTarget = {
     targetKey: key,
@@ -1149,4 +1169,8 @@ test('UI uses POST for /api/targets and /api/stream and folds targets updates fr
   } finally {
     cleanup();
   }
-});
+      },
+    },
+  ],
+  { salt: 'esp-ui-app' }
+);

@@ -12,21 +12,22 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $registerScript = Join-Path $repoRoot 'Register-Plugin.ps1'
+$envResolversPath = Join-Path $repoRoot 'shared\ps\TestEnvResolvers.ps1'
+if (-not [System.IO.File]::Exists($envResolversPath)) {
+    throw "Missing shared TestEnvResolvers.ps1 at '$envResolversPath'."
+}
+. $envResolversPath
 
 $passed = 0
 $failed = 0
+$registeredCases = New-Object System.Collections.Generic.List[object]
 
 function Assert-Test {
     param([string]$Name, [scriptblock]$Body)
-    try {
-        & $Body
-        Write-Host "[PASS] $Name" -ForegroundColor Green
-        $script:passed++
-    }
-    catch {
-        Write-Host "[FAIL] ${Name}: $($_.Exception.Message)" -ForegroundColor Red
-        $script:failed++
-    }
+    $registeredCases.Add([pscustomobject]@{
+        Name = $Name
+        Body = $Body
+    })
 }
 
 function Assert-True {
@@ -409,6 +410,7 @@ try {
 
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir '.git'))) 'Release zip must not contain .git'
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir 'shared\.git'))) 'Release zip must not contain shared\.git'
+        Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir 'shared\test'))) 'Release zip must not contain shared\test'
 
         $standaloneDest = Join-Path $testRoot 'standalone_installed'
         & (Join-Path $unpackedDir 'Register-Plugin.ps1') -PluginRoot $standaloneDest | Out-Null
@@ -416,17 +418,30 @@ try {
         $pycStandalone = @(Get-ChildItem -LiteralPath $standaloneDest -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq '__pycache__' -or $_.Name -like '*.pyc' })
         Assert-Equal $pycStandalone.Count 0 'Standalone installed bundle must contain zero __pycache__ or *.pyc files'
 
+        Assert-True (-not [System.IO.Directory]::Exists((Join-Path $standaloneDest 'shared\test'))) 'Standalone bundle must not contain shared\test'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\js\sidecarBootstrap.mjs'))) 'Standalone bundle missing shared/js/sidecarBootstrap.mjs'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ui\twoClickArm.js'))) 'Standalone bundle missing shared/ui/twoClickArm.js'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\py\antigravity_common\data_dir.py'))) 'Standalone bundle missing shared/py/antigravity_common/data_dir.py'
 
-        . (Join-Path $repoRoot 'shared\ps\TestEnvResolvers.ps1')
         $pyExe = Resolve-PythonToolCommand -Optional
         if ($null -ne $pyExe) {
             $probeOut = & $pyExe -B (Join-Path $standaloneDest 'tools\serial_monitor.py') '_probe-pid' $PID
             Assert-Equal $LASTEXITCODE 0 'Standalone installed tools/serial_monitor.py _probe-pid must exit 0'
             $probeJson = ($probeOut | Out-String) | ConvertFrom-Json
             Assert-True ([bool]$probeJson.ok) 'Standalone installed serial_monitor.py _probe-pid must return ok=true'
+        }
+    }
+
+    Invoke-OrderedTestCases -Cases @($registeredCases.ToArray()) -Salt 'Test-RegisterPlugin' -InvokeCase {
+        param($Case)
+        try {
+            & $Case.Body
+            Write-Host "[PASS] $($Case.Name)" -ForegroundColor Green
+            $script:passed++
+        }
+        catch {
+            Write-Host "[FAIL] $($Case.Name): $($_.Exception.Message)" -ForegroundColor Red
+            $script:failed++
         }
     }
 }

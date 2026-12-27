@@ -15,6 +15,11 @@ export const BUNDLED_SCRIPT_PATH = join(__dirname, '..', '..', 'tools', 'serial_
 let cachedPythonExe = null;
 let inFlightProbe = null;
 
+export function _resetPythonDiscoveryCacheForTest() {
+  cachedPythonExe = null;
+  inFlightProbe = null;
+}
+
 function hasPyserialAsync(pythonCandidate) {
   return new Promise((resolvePromise) => {
     execFile(

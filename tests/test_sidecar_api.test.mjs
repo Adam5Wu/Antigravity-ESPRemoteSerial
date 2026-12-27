@@ -7,8 +7,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 import {
   BUNDLED_SCRIPT_PATH,
+  _resetPythonDiscoveryCacheForTest,
   buildCliChildEnv,
   discoverPythonExecutable,
   resolveAppDataDir,
@@ -72,7 +74,12 @@ function queryPidFiletime(py, pid) {
   }).trim();
 }
 
-test('paths.mjs: resolveAppDataDir / resolveDataDir / buildCliChildEnv / sync resolveBrokerPaths / async discoverPythonExecutable', async () => {
+registerOrderedTests(
+  test,
+  [
+    {
+      name: 'paths.mjs: resolveAppDataDir / resolveDataDir / buildCliChildEnv / sync resolveBrokerPaths / async discoverPythonExecutable',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -121,6 +128,7 @@ test('paths.mjs: resolveAppDataDir / resolveDataDir / buildCliChildEnv / sync re
     assert.equal(wsDefaultEnv.ANTIGRAVITY_APP_DATA_DIR, resolveAppDataDir());
 
     // Async discoverPythonExecutable deduplicates concurrent cold-start probes and honors SERIAL_MONITOR_PYTHON override
+    _resetPythonDiscoveryCacheForTest();
     const p1 = discoverPythonExecutable();
     const p2 = discoverPythonExecutable();
     assert.equal(p1, p2, 'concurrent cold-start discoverPythonExecutable() calls must share one in-flight probe');
@@ -144,9 +152,11 @@ test('paths.mjs: resolveAppDataDir / resolveDataDir / buildCliChildEnv / sync re
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('brokerIpc.mjs & uiApi.mjs: listActiveBrokers, findActiveBroker, indexActiveBrokersByKey, and buildMergedTargets discover Python broker across differing TEMP dirs', async () => {
+      },
+    },
+    {
+      name: 'brokerIpc.mjs & uiApi.mjs: listActiveBrokers, findActiveBroker, indexActiveBrokersByKey, and buildMergedTargets discover Python broker across differing TEMP dirs',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const tempA = join(root, 'tempA');
   const tempB = join(root, 'tempB');
@@ -231,9 +241,11 @@ test('brokerIpc.mjs & uiApi.mjs: listActiveBrokers, findActiveBroker, indexActiv
     else process.env.TMP = prevTmp;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('brokerIpc.mjs: listActiveBrokers surfaces live unresponsive broker and stop falls back to serial_monitor.py stop', async () => {
+      },
+    },
+    {
+      name: 'brokerIpc.mjs: listActiveBrokers surfaces live unresponsive broker and stop falls back to serial_monitor.py stop',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -323,9 +335,11 @@ while True:
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('brokerIpc.mjs: _probe-pid invokes BUNDLED_SCRIPT_PATH even when SERIAL_MONITOR_SCRIPT points to a dummy script', async () => {
+      },
+    },
+    {
+      name: 'brokerIpc.mjs: _probe-pid invokes BUNDLED_SCRIPT_PATH even when SERIAL_MONITOR_SCRIPT points to a dummy script',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -389,9 +403,11 @@ test('brokerIpc.mjs: _probe-pid invokes BUNDLED_SCRIPT_PATH even when SERIAL_MON
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('brokerIpc.mjs: ensureBroker reuses valid broker JSON stdout directly and falls back when stdout is malformed', async () => {
+      },
+    },
+    {
+      name: 'brokerIpc.mjs: ensureBroker reuses valid broker JSON stdout directly and falls back when stdout is malformed',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -455,9 +471,11 @@ test('brokerIpc.mjs: ensureBroker reuses valid broker JSON stdout directly and f
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('brokerIpc.mjs: listActiveBrokers rejects mismatched or missing startFileTimeUtc even when SERIAL_MONITOR_PYTHON fails', async () => {
+      },
+    },
+    {
+      name: 'brokerIpc.mjs: listActiveBrokers rejects mismatched or missing startFileTimeUtc even when SERIAL_MONITOR_PYTHON fails',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -521,9 +539,11 @@ test('brokerIpc.mjs: listActiveBrokers rejects mismatched or missing startFileTi
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('brokerIpc.mjs: listActiveBrokers safely cleans up stale mon_*.json while preserving malformed, replaced, and unprobed files', async () => {
+      },
+    },
+    {
+      name: 'brokerIpc.mjs: listActiveBrokers safely cleans up stale mon_*.json while preserving malformed, replaced, and unprobed files',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -665,9 +685,11 @@ test('brokerIpc.mjs: listActiveBrokers safely cleans up stale mon_*.json while p
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('main.mjs & uiApi.mjs: startSidecar DI, /, /styles.css, /app.js Cache-Control: no-store and ?v= cache-busting', async () => {
+      },
+    },
+    {
+      name: 'main.mjs & uiApi.mjs: startSidecar DI, /, /styles.css, /app.js Cache-Control: no-store and ?v= cache-busting',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -735,9 +757,11 @@ test('main.mjs & uiApi.mjs: startSidecar DI, /, /styles.css, /app.js Cache-Contr
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('targets.mjs & POST /api/detach: validates/normalizes targets, omits backend sorter, and detaches cleanly', async () => {
+      },
+    },
+    {
+      name: 'targets.mjs & POST /api/detach: validates/normalizes targets, omits backend sorter, and detaches cleanly',
+      fn: async () => {
   assert.equal('sortTargets' in targetsMod, false);
   assert.equal('compareEndpoints' in targetsMod, false);
   assert.equal('parseIpv4SortableInt' in targetsMod, false);
@@ -843,9 +867,11 @@ test('targets.mjs & POST /api/detach: validates/normalizes targets, omits backen
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('POST /api/targets returns saved target set membership and POST /api/targets/sort persists sort config without sorting backend', async () => {
+      },
+    },
+    {
+      name: 'POST /api/targets returns saved target set membership and POST /api/targets/sort persists sort config without sorting backend',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -948,9 +974,11 @@ test('POST /api/targets returns saved target set membership and POST /api/target
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('uiApi & stateStore: unread preservation on sort/save/delete, rename createdAt & nickname clear, HTTP 400 baud validation, atomic JSON & camelCase wire schema', async () => {
+      },
+    },
+    {
+      name: 'uiApi & stateStore: unread preservation on sort/save/delete, rename createdAt & nickname clear, HTTP 400 baud validation, atomic JSON & camelCase wire schema',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -1139,9 +1167,11 @@ test('uiApi & stateStore: unread preservation on sort/save/delete, rename create
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('Zero JSON GET routes: /api/targets and /api/stream require POST + token; 405 on GET; 401 unauthenticated', async () => {
+      },
+    },
+    {
+      name: 'Zero JSON GET routes: /api/targets and /api/stream require POST + token; 405 on GET; 401 unauthenticated',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -1212,9 +1242,11 @@ test('Zero JSON GET routes: /api/targets and /api/stream require POST + token; 4
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('paths.mjs and tools/_serial_monitor/paths.py resolve identical sidecar data directories', async () => {
+      },
+    },
+    {
+      name: 'paths.mjs and tools/_serial_monitor/paths.py resolve identical sidecar data directories',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -1257,4 +1289,8 @@ test('paths.mjs and tools/_serial_monitor/paths.py resolve identical sidecar dat
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
+      },
+    },
+  ],
+  { salt: 'esp-sidecar-api' }
+);

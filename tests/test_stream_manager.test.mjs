@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 import { ensureBroker, findActiveBroker } from '../sidecars/monitor/brokerIpc.mjs';
 import { startSidecar } from '../sidecars/monitor/main.mjs';
 import { getCiSidecarOverrides } from './helpers/mock_sidecar.mjs';
@@ -51,7 +52,12 @@ function createTempEnv() {
   return { root, appData };
 }
 
-test('StreamSession wakes waitForUpdate immediately on log_storage/log_file failover and returns shallow copy in getSnapshot', async () => {
+registerOrderedTests(
+  test,
+  [
+    {
+      name: 'StreamSession wakes waitForUpdate immediately on log_storage/log_file failover and returns shallow copy in getSnapshot',
+      fn: async () => {
   const sess = new StreamSession({
     targetKey: 'rfc2217://127.0.0.1:3030',
     portUrl: 'rfc2217://127.0.0.1:3030?ign_set_control',
@@ -89,9 +95,11 @@ test('StreamSession wakes waitForUpdate immediately on log_storage/log_file fail
   assert.equal(snap.broker.logStorage, 'disk');
   assert.equal(snap.broker.logFile, 'C:\\data\\logs\\a.log');
   sess.destroy();
-});
-
-test('BrokerStreamManager executeAction: table-driven actions (reboot/mark/pause/resume/unsupported), unresponsive rejection, and stop fallback', async () => {
+      },
+    },
+    {
+      name: 'BrokerStreamManager executeAction: table-driven actions (reboot/mark/pause/resume/unsupported), unresponsive rejection, and stop fallback',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -240,9 +248,11 @@ while True:
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('BrokerStreamManager preserves pinned sessions across tab switches, tracks unread device lines, and detaches on hide', async () => {
+      },
+    },
+    {
+      name: 'BrokerStreamManager preserves pinned sessions across tab switches, tracks unread device lines, and detaches on hide',
+      fn: async () => {
   const mgr = new BrokerStreamManager();
   const keyA = 'rfc2217://127.0.0.1:4101';
   const keyB = 'rfc2217://127.0.0.1:4102';
@@ -370,9 +380,11 @@ test('BrokerStreamManager preserves pinned sessions across tab switches, tracks 
   } finally {
     mgr.closeAll();
   }
-});
-
-test('POST /api/pin validates input, preserves pin across /api/connect, and surfaces pinned/unreadCount on POST /api/targets', async () => {
+      },
+    },
+    {
+      name: 'POST /api/pin validates input, preserves pin across /api/connect, and surfaces pinned/unreadCount on POST /api/targets',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -502,9 +514,11 @@ test('POST /api/pin validates input, preserves pin across /api/connect, and surf
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('unread regression: switching B->C preserves background pinned A unread count, and _findUnreadStartSeq returns null when no newer lines exist', async () => {
+      },
+    },
+    {
+      name: 'unread regression: switching B->C preserves background pinned A unread count, and _findUnreadStartSeq returns null when no newer lines exist',
+      fn: async () => {
   const mgr = new BrokerStreamManager();
   const keyA = 'rfc2217://127.0.0.1:4201';
   const keyB = 'rfc2217://127.0.0.1:4202';
@@ -551,9 +565,11 @@ test('unread regression: switching B->C preserves background pinned A unread cou
   } finally {
     mgr.closeAll();
   }
-});
-
-test('real-broker end-to-end: background pin ignores replayed history, counts exact new UART lines, and places unreadStartSeq accurately for pinned & unpinned boards', async () => {
+      },
+    },
+    {
+      name: 'real-broker end-to-end: background pin ignores replayed history, counts exact new UART lines, and places unreadStartSeq accurately for pinned & unpinned boards',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -734,9 +750,11 @@ test('real-broker end-to-end: background pin ignores replayed history, counts ex
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('unresponsive guards in connect, ensureBroker, _connectLoop, ackTimeoutMs, pinned switch-back, and second-client setPin unread preservation', async () => {
+      },
+    },
+    {
+      name: 'unresponsive guards in connect, ensureBroker, _connectLoop, ackTimeoutMs, pinned switch-back, and second-client setPin unread preservation',
+      fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -950,9 +968,11 @@ while True:
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('TTL eviction (_markClientSeen, _sweepIdleSessions) & closeAll() on BrokerStreamManager', () => {
+      },
+    },
+    {
+      name: 'TTL eviction (_markClientSeen, _sweepIdleSessions) & closeAll() on BrokerStreamManager',
+      fn: () => {
   const key = 'rfc2217://127.0.0.1:54391';
   const portUrl = `${key}?ign_set_control`;
   const ttlMgr = new BrokerStreamManager({ knownClientTtlMs: 100, clientLeaseTtlMs: 50 });
@@ -982,9 +1002,11 @@ test('TTL eviction (_markClientSeen, _sweepIdleSessions) & closeAll() on BrokerS
   } finally {
     ttlMgr.closeAll();
   }
-});
-
-test('v2.0.0 structured_events frames ([BROKER_REPLAY_END] & [BROKER_STATE]) update state out-of-band without historical line clobbering', async () => {
+      },
+    },
+    {
+      name: 'v2.0.0 structured_events frames ([BROKER_REPLAY_END] & [BROKER_STATE]) update state out-of-band without historical line clobbering',
+      fn: async () => {
   let receivedSubscribeReq = null;
   const mockSockets = new Set();
   const mockBrokerSrv = net.createServer((sock) => {
@@ -1061,4 +1083,8 @@ test('v2.0.0 structured_events frames ([BROKER_REPLAY_END] & [BROKER_STATE]) upd
     for (const s of mockSockets) s.destroy();
     await new Promise((r) => mockBrokerSrv.close(r));
   }
-});
+      },
+    },
+  ],
+  { salt: 'esp-stream-manager' }
+);

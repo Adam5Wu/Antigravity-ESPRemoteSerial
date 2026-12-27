@@ -13,6 +13,16 @@ param(
     [switch]$Sequential,
 
     [Parameter(Mandatory = $false)]
+    [ValidateSet('shuffle', 'reverse', 'canonical')]
+    [string]$Order = 'shuffle',
+
+    [Parameter(Mandatory = $false)]
+    [Nullable[int]]$OrderSeed = $null,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$NoRamTemp,
+
+    [Parameter(Mandatory = $false)]
     [string]$JsonReport = '',
 
     [Parameter(Mandatory = $false)]
@@ -167,14 +177,18 @@ function Invoke-SingleSuite {
             }
             'PythonCore' {
                 $pyExe = Resolve-PythonToolCommand
-                $res = Invoke-CapturedProcess -FilePath $pyExe -Arguments @('-B', '-m', 'unittest', '-v', 'test_serial_monitor.SerialMonitorCoreTests') -WorkingDirectory $PSScriptRoot
+                $testOrderScript = Join-Path $repoRoot 'shared\test\test_order.py'
+                $pyPathEnv = if ([string]::IsNullOrWhiteSpace($env:PYTHONPATH)) { $PSScriptRoot } else { "$PSScriptRoot;$($env:PYTHONPATH)" }
+                $res = Invoke-CapturedProcess -FilePath $pyExe -Arguments @('-B', $testOrderScript, '-v', 'test_serial_monitor.SerialMonitorCoreTests') -ExtraEnv @{ PYTHONPATH = $pyPathEnv } -WorkingDirectory $PSScriptRoot
                 $outputLines = $res.Output
                 if ($res.ExitCode -ne 0) { throw "SerialMonitorCoreTests exited with code $($res.ExitCode)" }
                 $details = 'Python core CLI/broker/lease unit tests passed'
             }
             'PythonRamdisk' {
                 $pyExe = Resolve-PythonToolCommand
-                $res = Invoke-CapturedProcess -FilePath $pyExe -Arguments @('-B', '-m', 'unittest', '-v', 'test_serial_monitor.SerialMonitorRamdiskTests') -WorkingDirectory $PSScriptRoot
+                $testOrderScript = Join-Path $repoRoot 'shared\test\test_order.py'
+                $pyPathEnv = if ([string]::IsNullOrWhiteSpace($env:PYTHONPATH)) { $PSScriptRoot } else { "$PSScriptRoot;$($env:PYTHONPATH)" }
+                $res = Invoke-CapturedProcess -FilePath $pyExe -Arguments @('-B', $testOrderScript, '-v', 'test_serial_monitor.SerialMonitorRamdiskTests') -ExtraEnv @{ PYTHONPATH = $pyPathEnv } -WorkingDirectory $PSScriptRoot
                 $outputLines = $res.Output
                 if ($res.ExitCode -ne 0) { throw "SerialMonitorRamdiskTests exited with code $($res.ExitCode)" }
                 $details = 'Python RAMDisk, failover, and replay tests passed'
@@ -335,184 +349,221 @@ function Invoke-SingleSuite {
     }
 }
 
-$needsPyserial = @($selectedSuites | Where-Object { $_ -in @('PythonCore', 'PythonRamdisk', 'SidecarApi', 'StreamManager') }).Count -gt 0
-if ($needsPyserial) {
-    $resolvedPy = Initialize-PythonWithPyserial
-    if ([string]::IsNullOrWhiteSpace($env:SERIAL_MONITOR_PYTHON)) {
-        $env:SERIAL_MONITOR_PYTHON = $resolvedPy
-    }
-}
+$prevAgyOrder = [System.Environment]::GetEnvironmentVariable('AGY_TEST_ORDER', 'Process')
+$prevAgySeed = [System.Environment]::GetEnvironmentVariable('AGY_TEST_SEED', 'Process')
+$prevSerialPy = [System.Environment]::GetEnvironmentVariable('SERIAL_MONITOR_PYTHON', 'Process')
+$prevNoBytecode = [System.Environment]::GetEnvironmentVariable('PYTHONDONTWRITEBYTECODE', 'Process')
+$ramScratchHandle = $null
+$exitCode = 1
 
-$totalSw = [System.Diagnostics.Stopwatch]::StartNew()
-$results = New-Object System.Collections.Generic.List[object]
+try {
+    $orderCfg = Resolve-TestOrderConfig `
+        -Order $Order `
+        -OrderExplicit:($PSBoundParameters.ContainsKey('Order')) `
+        -OrderSeed $OrderSeed `
+        -SeedExplicit:($PSBoundParameters.ContainsKey('OrderSeed')) `
+        -Quiet:$QuietPass
 
-$parallelEligible = @('EncodingAndSyntax', 'Registration', 'PythonCore', 'PythonRamdisk', 'SidecarApi', 'StreamManager', 'UiApp', 'BrowserUi')
-$useParallel = (-not $Sequential) -and (@($selectedSuites).Count -gt 1)
+    $ramScratchHandle = Enter-TestRamScratch `
+        -ProjectName 'Antigravity-ESPRemoteSerial' `
+        -NoRamTemp:($NoRamTemp -or $CiOnly) `
+        -Quiet:$QuietPass
 
-if ($useParallel) {
-    $maxConcurrency = 4
-    $pendingQueue = New-Object 'System.Collections.Generic.Queue[string]'
-    # Schedule heaviest suites first across bounded worker slots to avoid CPU thrash
-    $priorityOrder = @('StreamManager', 'PythonCore', 'PythonRamdisk', 'SidecarApi', 'BrowserUi', 'Registration', 'EncodingAndSyntax', 'UiApp')
-    $remainingSerial = New-Object System.Collections.Generic.List[string]
-    foreach ($p in $priorityOrder) {
-        if ($selectedSuites -contains $p) {
-            $pendingQueue.Enqueue($p)
-        }
-    }
-    foreach ($s in $selectedSuites) {
-        if (($parallelEligible -contains $s) -and ($priorityOrder -notcontains $s)) {
-            $pendingQueue.Enqueue($s)
-        }
-        elseif ($parallelEligible -notcontains $s) {
-            $remainingSerial.Add($s)
+    [System.Environment]::SetEnvironmentVariable('PYTHONDONTWRITEBYTECODE', '1', 'Process')
+
+    $needsPyserial = @($selectedSuites | Where-Object { $_ -in @('PythonCore', 'PythonRamdisk', 'SidecarApi', 'StreamManager') }).Count -gt 0
+    if ($needsPyserial) {
+        $resolvedPy = Initialize-PythonWithPyserial
+        if ([string]::IsNullOrWhiteSpace($env:SERIAL_MONITOR_PYTHON)) {
+            $env:SERIAL_MONITOR_PYTHON = $resolvedPy
         }
     }
 
-    $activeJobs = New-Object System.Collections.Generic.List[object]
-    $completedEntries = New-Object System.Collections.Generic.List[object]
-    $metaPrefix = '##SUITE_ELAPSED_SEC##='
-    $runnerScriptPath = $PSCommandPath
+    $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $results = New-Object System.Collections.Generic.List[object]
 
-    $startQueuedJob = {
-        param([string]$SuiteToRun)
-        $job = Start-Job -ScriptBlock {
-            param($RunnerPath, $SuiteName, $IsCiOnly, $MarkerPrefix)
-            $innerSw = [System.Diagnostics.Stopwatch]::StartNew()
-            & $RunnerPath -Only $SuiteName -Sequential -CiOnly:$IsCiOnly -QuietPass
-            $ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
-            $innerSw.Stop()
-            Write-Output ("{0}{1:F3}" -f $MarkerPrefix, $innerSw.Elapsed.TotalSeconds)
-            if ($ec -ne 0) {
-                throw "Suite '$SuiteName' failed with exit code $ec"
-            }
-        } -ArgumentList $runnerScriptPath, $SuiteToRun, ([bool]$CiOnly), $metaPrefix
-        return [pscustomobject]@{
-            Suite = $SuiteToRun
-            Job   = $job
-            Sw    = [System.Diagnostics.Stopwatch]::StartNew()
-        }
-    }
+    $parallelEligible = @('EncodingAndSyntax', 'Registration', 'PythonCore', 'PythonRamdisk', 'SidecarApi', 'StreamManager', 'UiApp', 'BrowserUi')
+    $useParallel = (-not $Sequential) -and (@($selectedSuites).Count -gt 1)
 
-    while ($pendingQueue.Count -gt 0 -or $activeJobs.Count -gt 0) {
-        while ($pendingQueue.Count -gt 0 -and $activeJobs.Count -lt $maxConcurrency) {
-            $nextSuite = $pendingQueue.Dequeue()
-            $activeJobs.Add((& $startQueuedJob $nextSuite))
-        }
-        if ($activeJobs.Count -eq 0) { break }
-
-        $doneJob = Wait-Job -Job @($activeJobs | ForEach-Object { $_.Job }) -Any
-        $entryIdx = -1
-        for ($i = 0; $i -lt $activeJobs.Count; $i++) {
-            if ($activeJobs[$i].Job.Id -eq $doneJob.Id) {
-                $entryIdx = $i
-                break
+    if ($useParallel) {
+        $maxConcurrency = 4
+        $pendingQueue = New-Object 'System.Collections.Generic.Queue[string]'
+        # Schedule heaviest suites first across bounded worker slots to avoid CPU thrash (LPT scheduling)
+        $priorityOrder = @('BrowserUi', 'StreamManager', 'PythonCore', 'SidecarApi', 'Registration', 'EncodingAndSyntax', 'PythonRamdisk', 'UiApp')
+        $remainingSerial = New-Object System.Collections.Generic.List[string]
+        foreach ($p in $priorityOrder) {
+            if ($selectedSuites -contains $p) {
+                $pendingQueue.Enqueue($p)
             }
         }
-        $entry = $activeJobs[$entryIdx]
-        $activeJobs.RemoveAt($entryIdx)
-        $entry.Sw.Stop()
-
-        $prevJobEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            $jobOut = Receive-Job -Job $entry.Job 2>&1
+        foreach ($s in $selectedSuites) {
+            if (($parallelEligible -contains $s) -and ($priorityOrder -notcontains $s)) {
+                $pendingQueue.Enqueue($s)
+            }
+            elseif ($parallelEligible -notcontains $s) {
+                $remainingSerial.Add($s)
+            }
         }
-        finally {
-            $ErrorActionPreference = $prevJobEap
-        }
-        $failed = ($entry.Job.State -ne 'Completed')
-        Remove-Job -Job $entry.Job -Force
 
-        $measuredElapsed = $entry.Sw.Elapsed.TotalSeconds
-        $lines = New-Object System.Collections.Generic.List[string]
-        foreach ($item in @($jobOut)) {
-            if ($null -eq $item) { continue }
-            $txt = $item.ToString()
-            if ($txt.StartsWith($metaPrefix, [System.StringComparison]::Ordinal)) {
-                $parsed = 0.0
-                if ([double]::TryParse($txt.Substring($metaPrefix.Length), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsed)) {
-                    $measuredElapsed = $parsed
+        $activeJobs = New-Object System.Collections.Generic.List[object]
+        $completedEntries = New-Object System.Collections.Generic.List[object]
+        $metaPrefix = '##SUITE_ELAPSED_SEC##='
+        $runnerScriptPath = $PSCommandPath
+
+        $startQueuedJob = {
+            param([string]$SuiteToRun)
+            $job = Start-Job -ScriptBlock {
+                param($RunnerPath, $SuiteName, $IsCiOnly, $OrderMode, $OrderSeed, $MarkerPrefix)
+                $innerSw = [System.Diagnostics.Stopwatch]::StartNew()
+                & $RunnerPath -Only $SuiteName -Sequential -NoRamTemp -Order $OrderMode -OrderSeed $OrderSeed -CiOnly:$IsCiOnly -QuietPass
+                $ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+                $innerSw.Stop()
+                Write-Output ("{0}{1:F3}" -f $MarkerPrefix, $innerSw.Elapsed.TotalSeconds)
+                if ($ec -ne 0) {
+                    throw "Suite '$SuiteName' failed with exit code $ec"
+                }
+            } -ArgumentList $runnerScriptPath, $SuiteToRun, ([bool]$CiOnly), $orderCfg.Mode, ([int]$orderCfg.Seed), $metaPrefix
+            return [pscustomobject]@{
+                Suite = $SuiteToRun
+                Job   = $job
+                Sw    = [System.Diagnostics.Stopwatch]::StartNew()
+            }
+        }
+
+        while ($pendingQueue.Count -gt 0 -or $activeJobs.Count -gt 0) {
+            while ($pendingQueue.Count -gt 0 -and $activeJobs.Count -lt $maxConcurrency) {
+                $nextSuite = $pendingQueue.Dequeue()
+                $activeJobs.Add((& $startQueuedJob $nextSuite))
+            }
+            if ($activeJobs.Count -eq 0) { break }
+
+            $doneJob = Wait-Job -Job @($activeJobs | ForEach-Object { $_.Job }) -Any
+            $entryIdx = -1
+            for ($i = 0; $i -lt $activeJobs.Count; $i++) {
+                if ($activeJobs[$i].Job.Id -eq $doneJob.Id) {
+                    $entryIdx = $i
+                    break
                 }
             }
-            else {
-                $lines.Add($txt)
+            $entry = $activeJobs[$entryIdx]
+            $activeJobs.RemoveAt($entryIdx)
+            $entry.Sw.Stop()
+
+            $prevJobEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $jobOut = Receive-Job -Job $entry.Job 2>&1
             }
+            finally {
+                $ErrorActionPreference = $prevJobEap
+            }
+            $failed = ($entry.Job.State -ne 'Completed')
+            Remove-Job -Job $entry.Job -Force
+
+            $measuredElapsed = $entry.Sw.Elapsed.TotalSeconds
+            $lines = New-Object System.Collections.Generic.List[string]
+            foreach ($item in @($jobOut)) {
+                if ($null -eq $item) { continue }
+                $txt = $item.ToString()
+                if ($txt.StartsWith($metaPrefix, [System.StringComparison]::Ordinal)) {
+                    $parsed = 0.0
+                    if ([double]::TryParse($txt.Substring($metaPrefix.Length), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsed)) {
+                        $measuredElapsed = $parsed
+                    }
+                }
+                else {
+                    $lines.Add($txt)
+                }
+            }
+
+            $status = if ($failed) { 'FAIL' } else { 'PASS' }
+            $details = if ($failed) { ($lines | Select-Object -Last 3) -join ' | ' } else { "$($entry.Suite) passed" }
+
+            if (-not $QuietPass -or $failed) {
+                Write-Host ("==> {0} [{1}]" -f $entry.Suite, $status) -ForegroundColor $(if ($failed) { 'Red' } else { 'Cyan' })
+                foreach ($ln in $lines) {
+                    Write-Host $ln
+                }
+            }
+            $completedEntries.Add([pscustomobject]@{
+                Name           = $entry.Suite
+                Status         = $status
+                ElapsedSeconds = $measuredElapsed
+                Details        = $details
+            })
         }
 
-        $status = if ($failed) { 'FAIL' } else { 'PASS' }
-        $details = if ($failed) { ($lines | Select-Object -Last 3) -join ' | ' } else { "$($entry.Suite) passed" }
+        foreach ($ce in $completedEntries) {
+            $results.Add($ce)
+        }
 
-        if (-not $QuietPass -or $failed) {
-            Write-Host ("==> {0} [{1}]" -f $entry.Suite, $status) -ForegroundColor $(if ($failed) { 'Red' } else { 'Cyan' })
-            foreach ($ln in $lines) {
-                Write-Host $ln
+        if ($remainingSerial.Count -gt 0) {
+            $orderedRemaining = Get-OrderedTestItems -Items @($remainingSerial.ToArray()) -Mode $orderCfg.Mode -Seed $orderCfg.Seed -Salt 'ESPRemoteSerial-OuterSerial'
+            foreach ($s in $orderedRemaining) {
+                if (-not $QuietPass) {
+                    Write-Host ("==> Running {0}..." -f $s) -ForegroundColor Cyan
+                }
+                $r = Invoke-SingleSuite -SuiteName $s
+                if (-not $QuietPass -or $r.Status -eq 'FAIL') {
+                    foreach ($ln in @($r.Output)) {
+                        Write-Host $ln
+                    }
+                    if ($r.Status -eq 'FAIL') {
+                        Write-Host ("  [FAIL] {0}: {1}" -f $r.Name, $r.Details) -ForegroundColor Red
+                    }
+                }
+                $results.Add([pscustomobject]@{
+                    Name           = $r.Name
+                    Status         = $r.Status
+                    ElapsedSeconds = $r.ElapsedSeconds
+                    Details        = $r.Details
+                })
             }
         }
-        $completedEntries.Add([pscustomobject]@{
-            Name           = $entry.Suite
-            Status         = $status
-            ElapsedSeconds = $measuredElapsed
-            Details        = $details
-        })
+    }
+    else {
+        $orderedSuites = Get-OrderedTestItems -Items $selectedSuites -Mode $orderCfg.Mode -Seed $orderCfg.Seed -Salt 'ESPRemoteSerial-Outer'
+        foreach ($s in $orderedSuites) {
+            if (-not $QuietPass) {
+                Write-Host ("==> Running {0}..." -f $s) -ForegroundColor Cyan
+            }
+            $r = Invoke-SingleSuite -SuiteName $s
+            if (-not $QuietPass -or $r.Status -eq 'FAIL') {
+                foreach ($ln in @($r.Output)) {
+                    Write-Host $ln
+                }
+                if ($r.Status -eq 'FAIL') {
+                    Write-Host ("  [FAIL] {0}: {1}" -f $r.Name, $r.Details) -ForegroundColor Red
+                }
+            }
+            $results.Add([pscustomobject]@{
+                Name           = $r.Name
+                Status         = $r.Status
+                ElapsedSeconds = $r.ElapsedSeconds
+                Details        = $r.Details
+            })
+        }
     }
 
-    foreach ($ce in $completedEntries) {
-        $results.Add($ce)
-    }
+    $totalSw.Stop()
+    $summary = Write-PerfBudgetSummary `
+        -Results @($results.ToArray()) `
+        -TotalElapsedSeconds $totalSw.Elapsed.TotalSeconds `
+        -JsonReport $JsonReport `
+        -OrderMode $orderCfg.Mode `
+        -OrderSeed $orderCfg.Seed `
+        -QuietPass:$QuietPass
 
-    foreach ($s in $remainingSerial) {
-        if (-not $QuietPass) {
-            Write-Host ("==> Running {0}..." -f $s) -ForegroundColor Cyan
-        }
-        $r = Invoke-SingleSuite -SuiteName $s
-        if (-not $QuietPass -or $r.Status -eq 'FAIL') {
-            foreach ($ln in @($r.Output)) {
-                Write-Host $ln
-            }
-            if ($r.Status -eq 'FAIL') {
-                Write-Host ("  [FAIL] {0}: {1}" -f $r.Name, $r.Details) -ForegroundColor Red
-            }
-        }
-        $results.Add([pscustomobject]@{
-            Name           = $r.Name
-            Status         = $r.Status
-            ElapsedSeconds = $r.ElapsedSeconds
-            Details        = $r.Details
-        })
-    }
+    $exitCode = if ($summary.TotalFailed -gt 0) { 1 } else { 0 }
 }
-else {
-    foreach ($s in $selectedSuites) {
-        if (-not $QuietPass) {
-            Write-Host ("==> Running {0}..." -f $s) -ForegroundColor Cyan
-        }
-        $r = Invoke-SingleSuite -SuiteName $s
-        if (-not $QuietPass -or $r.Status -eq 'FAIL') {
-            foreach ($ln in @($r.Output)) {
-                Write-Host $ln
-            }
-            if ($r.Status -eq 'FAIL') {
-                Write-Host ("  [FAIL] {0}: {1}" -f $r.Name, $r.Details) -ForegroundColor Red
-            }
-        }
-        $results.Add([pscustomobject]@{
-            Name           = $r.Name
-            Status         = $r.Status
-            ElapsedSeconds = $r.ElapsedSeconds
-            Details        = $r.Details
-        })
+finally {
+    if ($null -ne $ramScratchHandle) {
+        Exit-TestRamScratch -Handle $ramScratchHandle -Quiet:$QuietPass
     }
+    [System.Environment]::SetEnvironmentVariable('PYTHONDONTWRITEBYTECODE', $prevNoBytecode, 'Process')
+    [System.Environment]::SetEnvironmentVariable('SERIAL_MONITOR_PYTHON', $prevSerialPy, 'Process')
+    [System.Environment]::SetEnvironmentVariable('AGY_TEST_ORDER', $prevAgyOrder, 'Process')
+    [System.Environment]::SetEnvironmentVariable('AGY_TEST_SEED', $prevAgySeed, 'Process')
 }
 
-$totalSw.Stop()
-$summary = Write-PerfBudgetSummary `
-    -Results @($results.ToArray()) `
-    -TotalElapsedSeconds $totalSw.Elapsed.TotalSeconds `
-    -JsonReport $JsonReport `
-    -QuietPass:$QuietPass
-
-if ($summary.TotalFailed -gt 0) {
-    exit 1
-}
-exit 0
+exit $exitCode

@@ -266,7 +266,7 @@ Write-TextAtomicUtf8NoBom -Path (Join-Path $regDir 'sidecars\monitor\sidecar.jso
 [void](Test-PluginRegisteredLayout `
     -PluginRoot $regDir `
     -RequiredRelPaths @($requiredLayout.ToArray()) `
-    -ForbiddenRelPaths @('assets\panel-dark.png', 'assets\panel-light.png', 'shared\.git', 'shared\tests') `
+    -ForbiddenRelPaths @('assets\panel-dark.png', 'assets\panel-light.png', 'shared\.git', 'shared\test', 'shared\tests') `
     -ThrowOnFailure)
 
 Write-Host "Registered plugin 'serial-monitor' -> $targetDesc" -ForegroundColor Green
