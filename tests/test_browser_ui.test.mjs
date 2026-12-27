@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -20,9 +21,13 @@ function createFakeStreamManager() {
   let stateSeq = 1;
   let sessionId = 'sess-browser-1';
   let brokerState = 'streaming';
+  let brokerBaud = 74880;
   let logStorage = 'ramdisk';
+  let leaseHolder = null;
   let attachedKey = null;
   let lines = [];
+  const pinnedKeys = new Set();
+  const unreadCounts = new Map();
   const actions = [];
   const waiters = new Set();
 
@@ -38,10 +43,10 @@ function createFakeStreamManager() {
     pid: 4242,
     state: brokerState,
     unresponsive: brokerState === 'unresponsive',
-    baud: 74880,
+    baud: brokerBaud,
     watcherCount: attachedKey ? 1 : 0,
     watchers: attachedKey ? [{ pid: process.pid, label: 'UI' }] : [],
-    leaseHolder: null,
+    leaseHolder,
     linesLogged: lines.length,
     bytesRx: lines.reduce((sum, l) => sum + (l.text?.length || 0), 0),
     logFile: 'C:\\Temp\\esp-test.log',
@@ -61,6 +66,24 @@ function createFakeStreamManager() {
 
   return {
     actions,
+    pinnedKeys,
+    unreadCounts,
+    getBrokerSummary() {
+      return {
+        state: brokerState,
+        baud: brokerBaud,
+        watcher_count: attachedKey ? 1 : 0,
+        lines_logged: lines.length,
+        bytes_rx: lines.reduce((sum, l) => sum + (l.text?.length || 0), 0),
+        log_file: 'C:\\Temp\\esp-test.log',
+        log_storage: logStorage,
+        lease_holder: leaseHolder,
+      };
+    },
+    setUnreadCount(key, count) {
+      unreadCounts.set(key, count);
+      notify();
+    },
     pushLine(text, kind = 'device') {
       seq += 1;
       lines.push({
@@ -71,9 +94,10 @@ function createFakeStreamManager() {
       });
       notify();
     },
-    setBrokerState(nextState, nextStorage = logStorage) {
+    setBrokerState(nextState, nextStorage = logStorage, nextLeaseHolder = null) {
       brokerState = nextState;
       logStorage = nextStorage;
+      leaseHolder = nextLeaseHolder;
       notify();
     },
     touchClientPresence() {},
@@ -85,13 +109,16 @@ function createFakeStreamManager() {
     getClientTargetStatus(key) {
       return {
         attached: key === attachedKey,
-        pinned: false,
-        unreadCount: 0,
+        pinned: pinnedKeys.has(key),
+        unreadCount: unreadCounts.get(key) || 0,
       };
     },
-    async connect({ targetKey }) {
+    async connect({ targetKey, baud }) {
+      const prevUnread = unreadCounts.get(targetKey) || 0;
+      unreadCounts.set(targetKey, 0);
       attachedKey = targetKey;
       brokerState = 'streaming';
+      if (baud) brokerBaud = Number(baud);
       sessionId = `sess-${targetKey}`;
       if (lines.length === 0) {
         seq = 1;
@@ -100,9 +127,15 @@ function createFakeStreamManager() {
         ];
       }
       notify();
-      return makeSnapshot(targetKey, 0);
+      return {
+        ...makeSnapshot(targetKey, 0),
+        unreadCount: prevUnread,
+      };
     },
     async setPin({ targetKey, pinned }) {
+      if (pinned) pinnedKeys.add(targetKey);
+      else pinnedKeys.delete(targetKey);
+      notify();
       return {
         pinned: Boolean(pinned),
         attached: targetKey === attachedKey,
@@ -203,6 +236,30 @@ test('BrowserUi: full Serial Monitor side-pane workflows in Headless Chromium', 
   });
 
   const baseUrl = `http://127.0.0.1:${sidecar.webPort}/?token=${encodeURIComponent(token)}`;
+  const runtimeDir = path.join(appDataDir, 'sidecar_data', 'serial-monitor', 'monitor', 'data', 'runtime');
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const mockBrokerStateFile = path.join(runtimeDir, 'mon_zeta.json');
+  const mockBrokerTargetKey = 'rfc2217://192.168.1.50:3031';
+  const mockBrokerPortUrl = 'rfc2217://192.168.1.50:3031?ign_set_control';
+  const mockBrokerServer = net.createServer((socket) => {
+    let buf = '';
+    socket.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      if (buf.includes('\n')) {
+        socket.end(
+          JSON.stringify({
+            ok: true,
+            pid: process.pid,
+            target_key: mockBrokerTargetKey,
+            port_url: mockBrokerPortUrl,
+            ...streamManager.getBrokerSummary(),
+          }) + '\n',
+        );
+      }
+    });
+  });
+  await new Promise((resolve) => mockBrokerServer.listen(0, '127.0.0.1', resolve));
+  const mockBrokerPort = mockBrokerServer.address().port;
   let browser;
   let page;
 
@@ -307,6 +364,70 @@ test('BrowserUi: full Serial Monitor side-pane workflows in Headless Chromium', 
       assert.equal(await page.getValue('#sort-key-select'), 'nickname');
       assert.equal(await page.getText('#sort-dir-btn'), '↓');
 
+      // Register live mock broker for Zeta Node so Pin / Unread / Detach->Running (Detached) work via real listActiveBrokers()
+      fs.writeFileSync(
+        mockBrokerStateFile,
+        JSON.stringify({
+          pid: process.pid,
+          ctrl_host: '127.0.0.1',
+          ctrl_port: mockBrokerPort,
+          target_key: mockBrokerTargetKey,
+          port_url: mockBrokerPortUrl,
+        }),
+        'utf8',
+      );
+      await page.click('#target-strip .target-chip:nth-child(1)');
+      await page.waitFor(
+        () => (document.getElementById('status-text')?.textContent || '').trim() === 'Streaming',
+        { message: 'Zeta Node streaming before pin check' },
+      );
+
+      // High 1: Pin / Unpin chip + background unread pill (5 & 99+) + keyboard chip nav + unread divider
+      await page.click('#target-strip .target-chip.selected .chip-status');
+      await page.waitFor(
+        () => Boolean(document.querySelector('#target-strip .target-chip.selected.pinned')),
+        { message: 'Zeta Node chip pinned' },
+      );
+      await page.click('#target-strip .target-chip:nth-child(2)');
+      await page.waitFor(
+        () => (document.getElementById('endpoint-summary')?.textContent || '').includes('Alpha Bench'),
+        { message: 'switched to Alpha Bench' },
+      );
+      streamManager.setUnreadCount(mockBrokerTargetKey, 5);
+      await page.click('#refresh-btn');
+      await page.waitFor(
+        () => (document.querySelector('#target-strip .target-chip:nth-child(1) .chip-unread-pill')?.textContent || '').trim() === '5',
+        { message: 'unread pill shows 5 on Zeta Node' },
+      );
+      streamManager.setUnreadCount(mockBrokerTargetKey, 120);
+      await page.click('#refresh-btn');
+      await page.waitFor(
+        () => (document.querySelector('#target-strip .target-chip:nth-child(1) .chip-unread-pill')?.textContent || '').trim() === '99+',
+        { message: 'unread pill caps at 99+ on Zeta Node' },
+      );
+      // Push enough lines and set unreadCount=4 so unread divider anchors cleanly when switching back via Enter
+      streamManager.setUnreadCount(mockBrokerTargetKey, 4);
+      for (let u = 0; u < 6; u += 1) {
+        streamManager.pushLine(`I (${90 + u}) bg: unread line ${u}`);
+      }
+      await page.evaluate(() => {
+        document.querySelector('#target-strip .target-chip:nth-child(1)')?.focus();
+      });
+      await page.press('Enter');
+      await page.waitFor(
+        () => (document.getElementById('endpoint-summary')?.textContent || '').includes('Zeta Node'),
+        { message: 'switched back to Zeta Node via Enter key' },
+      );
+      await page.waitForSelector('.unread-divider', { visible: true });
+      assert.match(await page.getText('.unread-divider'), /4 new messages/i);
+      // Unpin Zeta Node & remove mock broker before testing bookmark-delete -> Idle flow
+      await page.click('#target-strip .target-chip.selected .chip-status');
+      await page.waitFor(
+        () => !document.querySelector('#target-strip .target-chip.selected.pinned'),
+        { message: 'Zeta Node chip unpinned' },
+      );
+      fs.rmSync(mockBrokerStateFile, { force: true });
+
       // Delete COM4 bookmark via Edit -> Delete
       await page.click('#target-strip .target-chip:nth-child(2)');
       await page.waitForSelector('#monitor-section', { visible: true });
@@ -366,6 +487,80 @@ test('BrowserUi: full Serial Monitor side-pane workflows in Headless Chromium', 
         () => /MARK: mark-\d{6}/.test(document.getElementById('log-viewport')?.textContent || ''),
         { message: 'default timestamped mark inserted' },
       );
+      // High 2: Re-register active mock broker -> Detach -> 'Running (Detached)' -> Re-attach -> 'Streaming'
+      fs.writeFileSync(
+        mockBrokerStateFile,
+        JSON.stringify({
+          pid: process.pid,
+          ctrl_host: '127.0.0.1',
+          ctrl_port: mockBrokerPort,
+          target_key: mockBrokerTargetKey,
+          port_url: mockBrokerPortUrl,
+        }),
+        'utf8',
+      );
+      await page.click('#btn-attach'); // Detach
+      await page.waitFor(
+        () => (document.getElementById('status-text')?.textContent || '').trim() === 'Running (Detached)',
+        { message: 'Detach shows Running (Detached)' },
+      );
+      assert.equal(await page.getText('#btn-attach'), 'Attach');
+      await page.click('#btn-attach'); // Re-attach
+      await page.waitFor(
+        () => (document.getElementById('status-text')?.textContent || '').trim() === 'Streaming',
+        { message: 'Re-attach restores Streaming' },
+      );
+
+      // High 3: Leased (Flashing (esptool)) state disables Reboot & Pause while Mark & Stop remain enabled
+      streamManager.setBrokerState('leased', 'disk', { reason: 'esptool' });
+      await page.waitFor(
+        () => document.getElementById('status-pill')?.classList.contains('state-leased'),
+        { message: 'Leased status pill rendered' },
+      );
+      assert.equal(await page.getText('#status-text'), 'Flashing (esptool)');
+      assert.equal(await page.evaluate(() => document.getElementById('btn-reboot')?.disabled), true);
+      assert.equal(await page.evaluate(() => document.getElementById('btn-pause')?.disabled), true);
+      assert.equal(await page.evaluate(() => document.getElementById('btn-mark')?.disabled), false);
+      assert.equal(await page.evaluate(() => document.getElementById('btn-stop')?.disabled), false);
+      streamManager.setBrokerState('streaming', 'disk', null);
+      await page.waitFor(
+        () => (document.getElementById('status-text')?.textContent || '').trim() === 'Streaming',
+        { message: 'restored Streaming after leased state' },
+      );
+
+      // High 4: Edit existing target & submit via Connect (#cfg-connect-btn)
+      await page.click('#edit-target-btn');
+      await page.waitForSelector('#target-drawer', { visible: true });
+      await page.fill('#cfg-nickname', 'Zeta Renamed');
+      await page.selectOption('#cfg-baud-select', '115200');
+      await page.click('#cfg-connect-btn');
+      await page.waitFor(
+        () => {
+          const text = document.getElementById('endpoint-summary')?.textContent || '';
+          return text.includes('Zeta Renamed') && text.includes('115200');
+        },
+        { message: 'Connect submit updated target nickname and baud' },
+      );
+      await page.waitFor(
+        () => (document.getElementById('status-text')?.textContent || '').trim() === 'Streaming',
+        { message: 'Connect submit resumed Streaming' },
+      );
+
+      // Medium: Mark bar Cancel button closes #mark-form
+      await page.click('#btn-mark', { shift: true });
+      await page.waitForSelector('#mark-form', { visible: true });
+      await page.click('#mark-cancel');
+      await page.waitFor(
+        () => document.getElementById('mark-form')?.classList.contains('hidden'),
+        { message: 'mark bar closed on Cancel' },
+      );
+
+      // Medium: Invalid regex in #filter-input handled gracefully with zero console/page errors
+      await page.fill('#filter-input', '/[unclosed/i');
+      await page.waitForSelector('#filter-clear', { visible: true });
+      await page.click('#filter-clear');
+      assert.equal(await page.getValue('#filter-input'), '');
+
       await page.click('#btn-mark', { shift: true });
       await page.waitForSelector('#mark-form', { visible: true });
       await page.fill('#mark-input', 'before-ota');
@@ -436,13 +631,25 @@ test('BrowserUi: full Serial Monitor side-pane workflows in Headless Chromium', 
         { message: 'viewport cleared' },
       );
 
-      // Two-Click Arm Stop
+      // Two-Click Arm Stop: verify 1500ms TTL auto-disarm first, then arm + confirm stop
+      await page.click('#btn-stop');
+      await page.waitFor(
+        () => document.getElementById('btn-stop')?.classList.contains('armed'),
+        { message: 'stop button armed (pre-TTL expiry)' },
+      );
+      await page.waitFor(
+        () => !document.getElementById('btn-stop')?.classList.contains('armed'),
+        { message: 'stop button auto-disarmed after TTL', timeoutMs: 3000 },
+      );
+      assert.equal(await page.getText('#btn-stop-label'), 'Stop');
+
       await page.click('#btn-stop');
       await page.waitFor(
         () => document.getElementById('btn-stop')?.classList.contains('armed'),
         { message: 'stop button armed' },
       );
       assert.equal(await page.getText('#btn-stop-label'), 'Confirm');
+      fs.rmSync(mockBrokerStateFile, { force: true });
       await sleep(300); // pass 250ms guardMs
       await page.click('#btn-stop');
       await page.waitFor(
@@ -457,6 +664,7 @@ test('BrowserUi: full Serial Monitor side-pane workflows in Headless Chromium', 
   } finally {
     if (page) await page.close();
     if (browser) await browser.close();
+    await new Promise((resolve) => mockBrokerServer.close(() => resolve()));
     await sidecar.close();
     fs.rmSync(tempRoot, { recursive: true, force: true });
     if (savedAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
