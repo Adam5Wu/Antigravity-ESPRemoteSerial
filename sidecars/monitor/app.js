@@ -700,6 +700,12 @@ export function initMonitorApp(env = globalThis) {
       const res = await apiPost('/api/targets/delete', { targetKey: prevKey, clientId }, {}, env);
       setTargets(res.targets || []);
       if (state.selectedKey === prevKey && !state.targets.some((t) => t.targetKey === prevKey)) {
+        cancelActivePoll();
+        state.attached = false;
+        state.connecting = false;
+        state.streamState = 'detached';
+        state.liveBroker = null;
+        resetLogState();
         state.selectedKey = state.targets[0]?.targetKey || null;
       }
       renderer.closeDrawer();

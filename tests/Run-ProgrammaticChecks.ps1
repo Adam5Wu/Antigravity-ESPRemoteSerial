@@ -37,10 +37,10 @@ if (-not [System.IO.File]::Exists($envResolversPath)) {
 }
 . $envResolversPath
 
-$allSuites = @('EncodingAndSyntax', 'Registration', 'PythonCore', 'PythonRamdisk', 'SidecarApi', 'StreamManager', 'UiApp', 'Lint')
+$allSuites = @('EncodingAndSyntax', 'Registration', 'PythonCore', 'PythonRamdisk', 'SidecarApi', 'StreamManager', 'UiApp', 'BrowserUi', 'Lint')
 $aliasMap = @{
     'Python'  = @('PythonCore', 'PythonRamdisk')
-    'Sidecar' = @('SidecarApi', 'StreamManager', 'UiApp')
+    'Sidecar' = @('SidecarApi', 'StreamManager', 'UiApp', 'BrowserUi')
 }
 
 [string[]]$selectedSuites = if (@($Only).Count -gt 0) {
@@ -225,6 +225,30 @@ function Invoke-SingleSuite {
                 if ($res.ExitCode -ne 0) { throw "test_ui_app.test.mjs exited with code $($res.ExitCode)" }
                 $details = "Node ($nodeExe) UI unit suite passed"
             }
+            'BrowserUi' {
+                $browserExe = Resolve-ChromiumCommand -Optional
+                if ([string]::IsNullOrWhiteSpace($browserExe)) {
+                    if ($CiOnly -or $env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true') {
+                        throw 'No Chromium/Chrome/Edge executable found for BrowserUi in CI.'
+                    }
+                    $status = 'SKIP'
+                    $details = 'SKIP: no local Chromium/Chrome/Edge executable found'
+                    break
+                }
+                $nodeExe = Resolve-AgyNodeCommand -AllowSystemNodeFallback
+                $loaderUri = Resolve-SidecarSdkLoaderOrMockUri -RepoRoot $repoRoot -ForceMock:$CiOnly
+                $testFile = Join-Path $PSScriptRoot 'test_browser_ui.test.mjs'
+                $extraEnv = @{
+                    ANTIGRAVITY_TEST_BROWSER = $browserExe
+                }
+                if (-not [string]::IsNullOrWhiteSpace($env:AGY_BROWSER_ARTIFACT_DIR)) {
+                    $extraEnv['AGY_BROWSER_ARTIFACT_DIR'] = $env:AGY_BROWSER_ARTIFACT_DIR
+                }
+                $res = Invoke-CapturedProcess -FilePath $nodeExe -Arguments @('--import', $loaderUri, '--test', $testFile) -ExtraEnv $extraEnv -WorkingDirectory $repoRoot
+                $outputLines = $res.Output
+                if ($res.ExitCode -ne 0) { throw "test_browser_ui.test.mjs exited with code $($res.ExitCode)" }
+                $details = "Chromium UI suite passed ($browserExe)"
+            }
             'Lint' {
                 $ran = New-Object System.Collections.Generic.List[string]
                 $skipped = New-Object System.Collections.Generic.List[string]
@@ -322,14 +346,14 @@ if ($needsPyserial) {
 $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
 $results = New-Object System.Collections.Generic.List[object]
 
-$parallelEligible = @('EncodingAndSyntax', 'Registration', 'PythonCore', 'PythonRamdisk', 'SidecarApi', 'StreamManager', 'UiApp')
+$parallelEligible = @('EncodingAndSyntax', 'Registration', 'PythonCore', 'PythonRamdisk', 'SidecarApi', 'StreamManager', 'UiApp', 'BrowserUi')
 $useParallel = (-not $Sequential) -and (@($selectedSuites).Count -gt 1)
 
 if ($useParallel) {
     $maxConcurrency = 4
     $pendingQueue = New-Object 'System.Collections.Generic.Queue[string]'
     # Schedule heaviest suites first across bounded worker slots to avoid CPU thrash
-    $priorityOrder = @('StreamManager', 'PythonCore', 'PythonRamdisk', 'SidecarApi', 'Registration', 'EncodingAndSyntax', 'UiApp')
+    $priorityOrder = @('StreamManager', 'PythonCore', 'PythonRamdisk', 'SidecarApi', 'BrowserUi', 'Registration', 'EncodingAndSyntax', 'UiApp')
     $remainingSerial = New-Object System.Collections.Generic.List[string]
     foreach ($p in $priorityOrder) {
         if ($selectedSuites -contains $p) {
