@@ -9,32 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.0.0] - Unreleased
-
-Major v3.0.0 ecosystem alignment release integrating shared plugin infrastructure, strict POST-only sidecar API boundaries, Consumer Contract v3.0.0 alignment with Antigravity-CachedRAMBuild, modularized browser UI components, and standalone release-zip packaging.
+Major v3.0.0 ecosystem alignment integrating shared plugin infrastructure, strict POST-only sidecar API boundaries, Consumer Contract v3.0.0 alignment with Antigravity-CachedRAMBuild, modularized browser UI components, broker daemon concurrency hardening, and standalone release-zip packaging.
 
 ### Added
-- **Shared Plugin Infrastructure**:
-  - Mounted Antigravity-PluginCommon as a git submodule at `shared/` alongside root ESLint configuration and reusable CI/release GitHub Actions workflows.
+- **Shared Plugin Infrastructure & Headless Browser Verification**:
+  - Mounted Antigravity-PluginCommon as a git submodule at `shared/` alongside root ESLint configuration and reusable CI/release GitHub Actions workflows (with explicit `shared_include: 'py/*.py'` in `.github/workflows/release.yml`).
   - Added [docs/SECURITY.md](docs/SECURITY.md) documenting the loopback trust boundary, authentication guarantees, Win32 PID ownership checks, and consumer isolation.
-  - Added encoding/syntax/hygiene checks (`tests/Test-EncodingAndSyntax.ps1`) and standalone unpacked release-zip installation tests in `tests/Test-RegisterPlugin.ps1`.
+  - Added headless Chromium browser UI tests (`tests/Test-BrowserUi.mjs`), shared encoding/syntax/hygiene wrapper (`tests/Test-EncodingAndSyntax.ps1`), and standalone unpacked release-zip installation tests in `tests/Test-Registration.ps1`.
 - **Modular Browser UI**:
   - Split `sidecars/monitor/app.js` into focused ES modules (`ui/api.js`, `ui/sort.js`, `ui/armControls.js`, `ui/logView.js`, `ui/render.js`) loaded via native module scripts in `index.html` with zero inline handlers.
-  - Adopted `TwoClickArmController` from `shared/ui/twoClickArm.js` for destructive broker actions.
+  - Adopted `TwoClickArmController`, `sidecarClient.js`, and `themeSync.js` from `shared/ui/` for destructive broker actions, HTTP calls, and host theme synchronization.
 
 ### Changed
-- **Sidecar Auth & Data Directory Alignment**:
-  - Adopted shared sidecar bootstrap and data directory resolution helpers in `sidecars/monitor/main.mjs` and `paths.mjs`.
-  - Converted `/api/targets` and `/api/stream` from GET to **POST**-only endpoints (zero JSON data GET routes; HTTP 401 when unauthenticated, HTTP 405 on disallowed methods).
-  - Standardized 4xx/5xx responses via shared `jsonError` emitting `{ ok: false, error, code }`.
-  - Folded merged target updates into POST `/api/stream` responses and eliminated the legacy 2.5s targets polling timer.
-- **Python Path & Cached RAM Build Consumer Alignment**:
-  - Adopted shared data-dir helpers in `tools/_serial_monitor/paths.py` and `ramdisk.py`, honoring `CACHED_RAM_BUILD_DATA_DIR` overrides without reading foreign plugin executable data dirs and preserving standalone disk fallback when CRB is absent or dormant.
-  - Aligned subfolder validation with CRB Consumer Contract v3.0.0 (rejecting reserved names `builds`, `cache`, `temp`, `plugins` and dot-only segments).
-  - Updated Python sources and tests to pass strict ruff and ESLint verification.
-- **Installer & Verification Runner**:
-  - Updated `Register-Plugin.ps1` to use shared mirror helpers, bundle required `shared/` runtime files and `LICENSE` for standalone operation, exclude dev screenshots, and prune stale Python bytecode caches.
-  - Upgraded `tests/Run-ProgrammaticChecks.ps1` with parallel sub-suite execution, standard runner flags, shared env resolvers, and slowest-first performance budget reporting.
+- **Sidecar Auth, Lifecycle & Data Directory Alignment**:
+  - Adopted shared `sidecarBootstrap.mjs` (`constructSidecarApp`, `createSidecarApp`, `onServer`) and data directory resolution helpers in `sidecars/monitor/main.mjs` and `paths.mjs`, and aligned `package.json` (`private: true`) and `sidecar.json` (`env: {}`).
+  - Fixed `buildCliChildEnv()` in `sidecars/monitor/paths.mjs` to propagate custom non-foreign `ANTIGRAVITY_EXECUTABLE_DATA_DIR` values consistently to Python children.
+  - Exposed public `markClientSeen` and `snapshotActiveViewCursors` methods on `BrokerStreamManager` in `sidecars/monitor/streamManager.mjs`.
+  - Converted `/api/targets` and `/api/stream` from GET to **POST**-only endpoints (zero JSON data GET routes; HTTP 401 when unauthenticated, HTTP 405 on disallowed methods), standardized 4xx/5xx responses via `jsonError`, and folded merged target updates into POST `/api/stream`.
+- **Python Path, RAMDisk & Broker Concurrency**:
+  - Delegated CRB RAMDisk root discovery in `tools/_serial_monitor/ramdisk.py` to `shared/py/antigravity_common/data_dir.py` (`read_crb_ram_root`, `schemaVersion == 1`, reserved `tests` subfolder rejection), preserving standalone disk fallback when CRB is absent or dormant.
+  - Hardened `tools/_serial_monitor/daemon.py` across 7 concurrency/state-machine paths: `BROKER_STOP_SENTINEL` broadcast in `_shutdown_cleanup`, overlapping `lease_port` rejection + `lease_token` ownership, active-lease guards on `_cmd_pause` and `_cmd_resume`, `_connect_serial_if_needed` state-clobber guard, `_not_connecting_evt` wait + rollback in `_cmd_pause`, `_cmd_reboot` timeout clear + reset serialization, and `_lock`-protected failover/read checks.
+- **Installer, Naming Harmonization & Verification Runner**:
+  - Updated `Register-Plugin.ps1` to use `Sync-PluginBundleFiles` and `Write-RegisteredSidecarManifest`, bundle required `shared/` runtime files (including `sidecarClient.js` and `themeSync.js`) and `LICENSE`, exclude dev screenshots, and prune stale Python bytecode caches.
+  - Harmonized JS/PowerShell test names (`Test-*.mjs`, `tests/lib/`, `Test-Registration.ps1`), retired `mock_sidecar.mjs` in favor of `shared/test/mockSidecarLoader.mjs`, and adopted `shared/test/TestRunnerCore.ps1` (persistent PowerShell worker pool + CPU/SMT-aware `Resolve-AgyTestMaxWorkers`) and `shared/test/Invoke-RepoEncodingAndDocsCheck.ps1`.
+
+### Fixed
+- Fixed empty-key `ctrl.disarm()` timer leak in `sidecars/monitor/ui/armControls.js` by checking `ctrl.armed`.
+- Updated `README.md` uninstall guidance to unlink `-LinkSource` junctions safely without recursing into source checkouts.
 
 ### Breaking Changes
 - **HTTP POST Required for `/api/targets` and `/api/stream`**: Direct GET requests to JSON API routes return HTTP 405 (`METHOD_NOT_ALLOWED`). Clients must POST JSON bodies with valid token headers.
@@ -52,8 +53,8 @@ Clean breaking v2.0.0 release delivering architectural modularization, protocol/
   - Multi-tab pinning keeping background stream sessions alive across tab switches, per-tab unread badge pills, in-stream unread dividers, and pane hide/reopen restore.
   - Generalized two-click Stop confirmation control with double-click guard and progress fill.
 - **Modular Architecture**:
-  - Split sidecar backend into focused ESM modules (paths, targets, brokerIpc, session, streamManager, stateStore, uiApi, and dependency-injected main).
-  - Split CLI facade into the `tools/_serial_monitor/` package (paths, win32_proc, ramdisk, ipc, daemon, cli) plus stdlib-only process probing.
+  - Split sidecar backend into focused ESM modules (`paths`, `targets`, `brokerIpc`, `session`, `streamManager`, `stateStore`, `uiApi`, and dependency-injected `main`).
+  - Split CLI facade into the `tools/_serial_monitor/` package (`paths`, `win32_proc`, `ramdisk`, `ipc`, `daemon`, `cli`) plus stdlib-only process probing.
   - Added architectural documentation, CHANGELOG, and split Node/Python/PowerShell test suites.
 
 ### Changed
@@ -69,7 +70,19 @@ Clean breaking v2.0.0 release delivering architectural modularization, protocol/
 
 ---
 
-## [1.0.0] - 2026-12-10
+## [1.2.0] - 2026-12-14
+
+Maintenance release refining RFC2217 serial monitoring reliability, upload lease handoff, and sidecar packaging prior to the v2.0.0 modularization.
+
+---
+
+## [1.1.0] - 2026-11-16
+
+Incremental update expanding multi-client serial monitor controls, upload wrapper diagnostics, and Windows installation support.
+
+---
+
+## [1.0.0] - 2026-11-15
 
 Initial release of **Antigravity-ESPRemoteSerial**:
 - PlatformIO RFC2217 flashing patch (`tools/pio_hub4com_rfc2217.py`) with Telnet binary negotiation, parameter dedup, single-packet reset, and deferred upload reset.

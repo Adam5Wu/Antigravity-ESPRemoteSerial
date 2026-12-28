@@ -144,8 +144,8 @@ function createFakeStreamManager() {
       if (attachedKey === targetKey) attachedKey = null;
       notify();
     },
-    _markClientSeen() {},
-    async _snapshotActiveViewCursors() {},
+    markClientSeen() {},
+    async snapshotActiveViewCursors() {},
     detachClientEverywhere() {
       attachedKey = null;
       notify();
@@ -290,11 +290,11 @@ async function withIsolatedEspSidecar({ seedTargets = [], seedLines = [], writeB
       writeMockBroker,
     });
   } finally {
+    await sidecar.close();
     for (const sock of brokerSockets) {
       sock.destroy();
     }
     await new Promise((resolve) => mockBrokerServer.close(() => resolve()));
-    await sidecar.close();
     fs.rmSync(tempRoot, { recursive: true, force: true });
     envGuard.restore();
   }

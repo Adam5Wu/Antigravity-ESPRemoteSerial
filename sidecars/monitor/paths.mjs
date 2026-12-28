@@ -5,9 +5,19 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAntigravityAppDataDir, resolveOwnSidecarDataDir } from '../../shared/js/dataDir.mjs';
+
+const SIDECAR_DATA_PLUGIN_RE = /(?:^|[\\/])sidecar_data[\\/]([^\\/]+)(?:[\\/]|$)/i;
+
+function isForeignExecDataDir(exeDir) {
+  const raw = (exeDir || '').trim();
+  if (!raw) return false;
+  const norm = resolve(raw).replace(/[\\/]+$/, '');
+  const match = SIDECAR_DATA_PLUGIN_RE.exec(norm);
+  return Boolean(match && match[1].toLowerCase() !== 'serial-monitor');
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const BUNDLED_SCRIPT_PATH = join(__dirname, '..', '..', 'tools', 'serial_monitor.py');
@@ -94,7 +104,12 @@ export function resolveDataDir() {
 
 export function buildCliChildEnv() {
   const env = { ...process.env };
-  delete env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const rawExeDir = (env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || '').trim();
+  if (!rawExeDir || isForeignExecDataDir(rawExeDir)) {
+    delete env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  } else {
+    env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = rawExeDir;
+  }
   const trimmedAppData = (env.ANTIGRAVITY_APP_DATA_DIR || '').trim();
   if (trimmedAppData) {
     env.ANTIGRAVITY_APP_DATA_DIR = trimmedAppData;

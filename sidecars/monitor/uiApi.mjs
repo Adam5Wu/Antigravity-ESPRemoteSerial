@@ -26,6 +26,8 @@ const STATIC_ASSETS = {
   '/ui/logView.js': ['ui/logView.js', 'application/javascript; charset=utf-8', false],
   '/ui/render.js': ['ui/render.js', 'application/javascript; charset=utf-8', false],
   '/shared/ui/twoClickArm.js': ['ui/twoClickArm.js', 'application/javascript; charset=utf-8', true],
+  '/shared/ui/sidecarClient.js': ['ui/sidecarClient.js', 'application/javascript; charset=utf-8', true],
+  '/shared/ui/themeSync.js': ['ui/themeSync.js', 'application/javascript; charset=utf-8', true],
 };
 
 const BOOT_ASSET_VERSION = Date.now().toString(36);
@@ -324,8 +326,8 @@ export function registerUiApi(app, { webRoot, stateStore, streamManager, Respons
       } else if (clientId) {
         const keepPinned = Boolean(data?.keepPinned);
         const keepTargetKey = data?.keepTargetKey ? canonicalTargetKey(data.keepTargetKey) : null;
-        streamManager._markClientSeen(clientId);
-        await streamManager._snapshotActiveViewCursors(clientId, keepTargetKey);
+        streamManager.markClientSeen(clientId);
+        await streamManager.snapshotActiveViewCursors(clientId, keepTargetKey);
         streamManager.detachClientEverywhere(clientId, keepTargetKey, { keepPinned });
       }
 

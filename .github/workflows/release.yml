@@ -17,3 +17,4 @@ jobs:
       python_paths: 'tools tests'
       test_runner: tests/Run-ProgrammaticChecks.ps1
       eslint_targets: '.'
+      shared_include: 'py/*.py'

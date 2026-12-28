@@ -823,6 +823,265 @@ class SerialMonitorCoreTests(_SerialMonitorTestBase):
             s1.close()
             s2.close()
 
+    def test_daemon_shutdown_cleanup_broadcasts_stop_sentinel(self) -> None:
+        log_path = os.path.join(self.tmp_root, "shutdown_sentinel.log")
+        daemon = daemon_mod.SerialBrokerDaemon("rfc2217://127.0.0.1:44445?ign_set_control", 74880, log_path)
+        s_client, s_server = socket.socketpair()
+        s_client.settimeout(2.0)
+        sub = daemon_mod.Subscriber(s_server, client_pid=123, label="watch-sentinel")
+        with daemon._lock:
+            daemon._subscribers.append(sub)
+        try:
+            daemon._shutdown_cleanup(bytearray(b"final-partial"))
+            chunks = []
+            while True:
+                data = s_client.recv(4096)
+                if not data:
+                    break
+                chunks.append(data.decode("utf-8", errors="replace"))
+            text = "".join(chunks)
+            self.assertIn("final-partial", text)
+            self.assertIn(paths.BROKER_STOP_SENTINEL, text)
+        finally:
+            s_client.close()
+            s_server.close()
+
+    def test_daemon_lease_port_rejects_overlap_and_isolates_lease_token(self) -> None:
+        log_path = os.path.join(self.tmp_root, "lease_overlap.log")
+        daemon = daemon_mod.SerialBrokerDaemon("rfc2217://127.0.0.1:44446?ign_set_control", 74880, log_path)
+        daemon._state = "streaming"
+
+        s1_client, s1_server = socket.socketpair()
+        s2_client, s2_server = socket.socketpair()
+        s1_client.settimeout(3.0)
+        s2_client.settimeout(3.0)
+
+        t1 = threading.Thread(
+            target=daemon._handle_lease_port,
+            args=(s1_server, {"cmd": "lease_port", "reason": "esptool-a", "pid": 101, "timeout": 10}),
+            daemon=True,
+        )
+        t1.start()
+        try:
+            ack1 = json.loads(self._read_socket_until(s1_client, "\n").splitlines()[0])
+            self.assertTrue(ack1["ok"])
+            self.assertEqual(ack1["state"], "leased")
+            token_a = daemon._lease_token
+            self.assertIsNotNone(token_a)
+
+            # Overlapping lease from Client B must be rejected without clobbering Client A
+            daemon._handle_lease_port(
+                s2_server,
+                {"cmd": "lease_port", "reason": "esptool-b", "pid": 202, "timeout": 10},
+            )
+            ack2 = json.loads(self._read_socket_until(s2_client, "\n").splitlines()[0])
+            self.assertFalse(ack2["ok"])
+            self.assertIn("already leased", ack2["error"].lower())
+            self.assertEqual(ack2["holder"]["pid"], 101)
+            self.assertEqual(daemon._lease_holder["pid"], 101)
+            self.assertEqual(daemon._lease_token, token_a)
+
+            # Token mismatch in cleanup must not clear a newer lease holder
+            with daemon._lock:
+                daemon._lease_token = "different-token"
+                daemon._lease_holder = {"pid": 303, "reason": "esptool-c", "since": "now"}
+            s1_client.sendall(b'{"cmd":"release_port","reset":false}\n')
+            rel1 = json.loads(self._read_socket_until(s1_client, "\n").splitlines()[0])
+            self.assertTrue(rel1["ok"])
+            t1.join(timeout=2.0)
+            self.assertEqual(daemon._lease_holder["pid"], 303)
+            self.assertEqual(daemon._state, "leased")
+        finally:
+            s1_client.close()
+            s1_server.close()
+            s2_client.close()
+            s2_server.close()
+            t1.join(timeout=2.0)
+
+    def test_daemon_pause_and_resume_reject_active_lease(self) -> None:
+        log_path = os.path.join(self.tmp_root, "lease_guards.log")
+        daemon = daemon_mod.SerialBrokerDaemon("rfc2217://127.0.0.1:44447?ign_set_control", 74880, log_path)
+        with daemon._lock:
+            daemon._lease_holder = {"pid": 777, "reason": "esptool", "since": "now"}
+            daemon._lease_token = "tok-777"
+            daemon._paused_until = time.monotonic() + 60.0
+            daemon._pause_reason = "esptool (pid=777)"
+            daemon._state = "leased"
+
+        pause_resp = daemon._cmd_pause({"timeout": 30, "reason": "ui"})
+        self.assertFalse(pause_resp["ok"])
+        self.assertIn("leased", pause_resp["error"].lower())
+        self.assertEqual(daemon._state, "leased")
+        self.assertEqual(daemon._lease_holder["pid"], 777)
+
+        resume_resp = daemon._cmd_resume({"reason": "ui", "reset": True})
+        self.assertFalse(resume_resp["ok"])
+        self.assertIn("leased", resume_resp["error"].lower())
+        self.assertEqual(daemon._state, "leased")
+        self.assertEqual(daemon._lease_holder["pid"], 777)
+        self.assertFalse(daemon._reboot_req_evt.is_set())
+
+    def test_daemon_connect_exception_preserves_paused_and_leased_state(self) -> None:
+        log_path = os.path.join(self.tmp_root, "connect_exc.log")
+        daemon = daemon_mod.SerialBrokerDaemon("rfc2217://127.0.0.1:44448?ign_set_control", 74880, log_path)
+
+        def _pause_and_fail(*_args, **_kwargs):
+            with daemon._lock:
+                daemon._paused_until = time.monotonic() + 30.0
+                daemon._state = "paused"
+            raise OSError("port busy")
+
+        with mock.patch.object(daemon_mod, "open_serial_passive", side_effect=_pause_and_fail):
+            ser, *_ = daemon._connect_serial_if_needed(False, 0.15, False)
+        self.assertIsNone(ser)
+        self.assertEqual(daemon._state, "paused")
+
+        daemon._paused_until = 0.0
+
+        def _lease_and_fail(*_args, **_kwargs):
+            with daemon._lock:
+                daemon._lease_holder = {"pid": 888, "reason": "esptool", "since": "now"}
+                daemon._state = "leased"
+            raise OSError("port leased")
+
+        with mock.patch.object(daemon_mod, "open_serial_passive", side_effect=_lease_and_fail):
+            ser2, *_ = daemon._connect_serial_if_needed(False, 0.15, False)
+        self.assertIsNone(ser2)
+        self.assertEqual(daemon._state, "leased")
+
+    def test_daemon_cmd_pause_waits_not_connecting_and_rolls_back_on_timeout(self) -> None:
+        log_path = os.path.join(self.tmp_root, "pause_rollback.log")
+        daemon = daemon_mod.SerialBrokerDaemon("rfc2217://127.0.0.1:44449?ign_set_control", 74880, log_path)
+        daemon._state = "streaming"
+        daemon._paused_until = 0.0
+        daemon._pause_reason = ""
+        daemon._not_connecting_evt.clear()
+
+        with mock.patch.object(daemon._not_connecting_evt, "wait", return_value=False) as m_wait:
+            resp = daemon._cmd_pause({"timeout": 60, "reason": "ui"})
+        m_wait.assert_called_once_with(timeout=4.0)
+        self.assertFalse(resp["ok"])
+        self.assertIn("busy establishing serial connection", resp["error"])
+        self.assertEqual(daemon._state, "streaming")
+        self.assertEqual(daemon._paused_until, 0.0)
+        self.assertEqual(daemon._pause_reason, "")
+
+        daemon._not_connecting_evt.set()
+        ok_resp = daemon._cmd_pause({"timeout": 60, "reason": "ui"})
+        self.assertTrue(ok_resp["ok"])
+        self.assertEqual(ok_resp["state"], "paused")
+        self.assertEqual(daemon._state, "paused")
+
+    def test_daemon_cmd_reboot_clears_req_evt_on_timeout_and_serializes(self) -> None:
+        log_path = os.path.join(self.tmp_root, "reboot_timeout.log")
+        daemon = daemon_mod.SerialBrokerDaemon("rfc2217://127.0.0.1:44450?ign_set_control", 74880, log_path)
+        daemon._state = "reconnecting"
+
+        with mock.patch.object(daemon._reboot_done_evt, "wait", return_value=False):
+            resp = daemon._cmd_reboot({"capture": 0.0})
+        self.assertFalse(resp["ok"])
+        self.assertIn("Timed out", resp["error"])
+        self.assertFalse(daemon._reboot_req_evt.is_set(), "_reboot_req_evt must be cleared on timeout")
+
+        # Concurrent _cmd_resume(reset=True) waits on _reboot_lock until in-flight _cmd_reboot completes
+        entered_wait = threading.Event()
+        release_wait = threading.Event()
+        resume_done = threading.Event()
+
+        def _blocking_wait(timeout=None):
+            entered_wait.set()
+            release_wait.wait(timeout=2.0)
+            daemon._reboot_err = None
+            return True
+
+        reboot_res_holder: list[dict] = []
+        t_rb = threading.Thread(
+            target=lambda: reboot_res_holder.append(
+                daemon._cmd_reboot({"capture": 0.0})
+            ),
+            daemon=True,
+        )
+        with mock.patch.object(daemon._reboot_done_evt, "wait", side_effect=_blocking_wait):
+            t_rb.start()
+            self.assertTrue(entered_wait.wait(timeout=2.0))
+            t_res = threading.Thread(
+                target=lambda: (daemon._cmd_resume({"reason": "cli", "reset": True}), resume_done.set()),
+                daemon=True,
+            )
+            t_res.start()
+            time.sleep(0.08)
+            self.assertFalse(resume_done.is_set(), "_cmd_resume(reset=True) must serialize behind _cmd_reboot")
+            release_wait.set()
+            t_rb.join(timeout=2.0)
+            t_res.join(timeout=2.0)
+        self.assertTrue(resume_done.is_set())
+        self.assertTrue(reboot_res_holder[0]["ok"])
+
+    def test_daemon_lock_discipline_failover_and_read_error_paused_check(self) -> None:
+        srv = MockTcpSerialServer()
+        self._write_crb_config(
+            {"schemaVersion": 1, "state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}}
+        )
+        ram_drive = os.path.join(self.tmp_root, "ram_lock_disc")
+        ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
+        ram_log = os.path.join(ram_plugin_root, "logs", "disc.log")
+        os.makedirs(os.path.join(ram_plugin_root, "logs"), exist_ok=True)
+
+        daemon = daemon_mod.SerialBrokerDaemon(
+            srv.port_url,
+            74880,
+            ram_log,
+            idle_timeout=30.0,
+            log_storage="ramdisk",
+            ram_plugin_root=ram_plugin_root,
+            drive_root_fn=lambda _: ram_drive,
+        )
+        observed_in_write: list[tuple[bool, str, str]] = []
+        orig_write_state = daemon._write_state_file
+
+        def _spy_write_state():
+            # Verify _lock is held (non-blocking acquire returns False) and fields are already updated
+            acquired = daemon._lock.acquire(blocking=False)
+            if acquired:
+                daemon._lock.release()
+            observed_in_write.append((not acquired, daemon.log_storage, daemon.log_file))
+            return orig_write_state()
+
+        try:
+            with mock.patch.object(daemon, "_write_state_file", side_effect=_spy_write_state):
+                with daemon._log_lock:
+                    _notice, did = daemon._failover_to_disk_locked()
+            self.assertTrue(did)
+            self.assertEqual(len(observed_in_write), 1)
+            self.assertTrue(observed_in_write[0][0], "log_storage/log_file and _write_state_file must run inside _lock")
+            self.assertEqual(observed_in_write[0][1], "disk")
+
+            # Read-error branch in run() must read _paused_until inside _lock and skip drop notice when paused
+            emitted_msgs: list[str] = []
+            daemon2 = daemon_mod.SerialBrokerDaemon(srv.port_url, 74880, os.path.join(self.tmp_root, "read_err.log"), idle_timeout=30.0)
+            mock_ser = mock.Mock()
+
+            def _read_pause_and_raise(_n):
+                with daemon2._lock:
+                    daemon2._paused_until = time.monotonic() + 30.0
+                    daemon2._state = "paused"
+                    daemon2._ser = None
+                daemon2._stop_evt.set()
+                raise OSError("closed during pause")
+
+            mock_ser.read.side_effect = _read_pause_and_raise
+            daemon2._ser = mock_ser
+            with (
+                mock.patch.object(daemon2, "_connect_serial_if_needed", return_value=(mock_ser, True, 0.15, False)),
+                mock.patch.object(daemon2, "_emit_meta", side_effect=lambda m: emitted_msgs.append(m) or 0),
+            ):
+                daemon2.run()
+            self.assertFalse(any("Serial link dropped" in m for m in emitted_msgs))
+        finally:
+            if daemon._log_fh is not None:
+                daemon._log_fh.close()
+            srv.close()
+
     # ------------------------------------------------------------------
     # 5. RAMDisk Discovery Matrix, Lock Lifecycle, TOCTOU Rollback, Failover
     # ------------------------------------------------------------------
@@ -836,16 +1095,22 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
 
         self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
 
-        self._write_crb_config({"state": "dormant", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
+        self._write_crb_config({"schemaVersion": 1, "state": "dormant", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
         self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
 
-        self._write_crb_config({"state": "active", "pendingJob": {"action": "rebuild"}, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
+        self._write_crb_config({"schemaVersion": 1, "state": "active", "pendingJob": {"action": "rebuild"}, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
         self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
 
-        self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "c"}, "build": {"rootSubfolder": ""}})
+        self._write_crb_config({"schemaVersion": 1, "state": "active", "pendingJob": None, "volume": {"driveLetter": "c"}, "build": {"rootSubfolder": ""}})
         self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
 
+        # Missing or non-1 schemaVersion must return None
         self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
+        self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
+        self._write_crb_config({"schemaVersion": 2, "state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
+        self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive))
+
+        self._write_crb_config({"schemaVersion": 1, "state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
         self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: os.path.join(self.tmp_root, "nonexistent")))
 
         for bad_sub in [
@@ -860,6 +1125,8 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
             "cache",
             "temp",
             "plugins",
+            "tests",
+            "TESTS/sub",
             "BUILDS/sub",
             ".",
             "..",
@@ -868,10 +1135,10 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
             "trailing/",
             "double//slash",
         ]:
-            self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": bad_sub}})
+            self._write_crb_config({"schemaVersion": 1, "state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": bad_sub}})
             self.assertIsNone(ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive), f"Should reject {bad_sub!r}")
 
-        self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": "fresh_sub/nested"}})
+        self._write_crb_config({"schemaVersion": 1, "state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": "fresh_sub/nested"}})
         resolved = ramdisk.resolve_ramdisk_plugin_root(drive_root_fn=lambda _: fake_drive)
         expected = os.path.join(fake_drive, "fresh_sub", "nested", "plugins", "serial-monitor")
         self.assertEqual(resolved, expected)
@@ -883,7 +1150,7 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
         crb_override = os.path.join(self.tmp_root, "crb_override_data")
         os.makedirs(crb_override, exist_ok=True)
         with open(os.path.join(crb_override, "config.json"), "w", encoding="utf-8") as fh:
-            json.dump({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": "override_sub"}}, fh)
+            json.dump({"schemaVersion": 1, "state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": "override_sub"}}, fh)
         with mock.patch.dict(
             os.environ,
             {
@@ -912,7 +1179,7 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
         threading.Thread(target=http_srv.serve_forever, daemon=True).start()
 
         self._write_crb_runtime(http_port)
-        self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
+        self._write_crb_config({"schemaVersion": 1, "state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
 
         ram_drive = os.path.join(self.tmp_root, "ram_root")
         ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
@@ -986,7 +1253,7 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
     def test_post_lock_pending_job_race_rollback_to_disk(self) -> None:
         srv = MockTcpSerialServer()
         self._write_crb_config(
-            {"state": "active", "pendingJob": {"action": "rebuild"}, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}}
+            {"schemaVersion": 1, "state": "active", "pendingJob": {"action": "rebuild"}, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}}
         )
         ram_plugin_root = os.path.join(self.tmp_root, "ram_race", "plugins", "serial-monitor")
         ram_log = os.path.join(ram_plugin_root, "logs", "race.log")
@@ -1030,7 +1297,7 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
 
     def test_runtime_disk_failover_and_reboot_capture(self) -> None:
         srv = MockTcpSerialServer()
-        self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
+        self._write_crb_config({"schemaVersion": 1, "state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
         ram_drive = os.path.join(self.tmp_root, "ram_failover")
         ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
         ram_log = os.path.join(ram_plugin_root, "logs", "failover.log")
@@ -1168,7 +1435,7 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
         self.assertFalse(ramdisk.verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
 
         self._write_crb_config(
-            {"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}},
+            {"schemaVersion": 1, "state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}},
             encoding="utf-8-sig",
         )
         self.assertFalse(ramdisk.verify_ramdisk_still_eligible(c_plugin_root))
@@ -1178,13 +1445,13 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
         self.assertTrue(ramdisk.verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
 
         self._write_crb_config(
-            {"state": "dormant", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}},
+            {"schemaVersion": 1, "state": "dormant", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}},
             encoding="utf-8-sig",
         )
         self.assertFalse(ramdisk.verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
 
         self._write_crb_config(
-            {"state": "active", "pendingJob": {"action": "rebuild"}, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}},
+            {"schemaVersion": 1, "state": "active", "pendingJob": {"action": "rebuild"}, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}},
             encoding="utf-8-sig",
         )
         self.assertFalse(ramdisk.verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
@@ -1538,7 +1805,7 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
 
     def test_structured_events_opt_in_protocol_and_clean_logs(self) -> None:
         srv = MockTcpSerialServer()
-        self._write_crb_config({"state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
+        self._write_crb_config({"schemaVersion": 1, "state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
         ram_drive = os.path.join(self.tmp_root, "ram_struct")
         ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
         ram_log = os.path.join(ram_plugin_root, "logs", "struct.log")

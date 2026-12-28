@@ -8,6 +8,7 @@ import os
 import socket
 import threading
 import time
+import uuid
 from collections import deque
 from contextlib import suppress
 from typing import TYPE_CHECKING
@@ -160,7 +161,9 @@ class SerialBrokerDaemon:
         self._paused_until: float = 0.0
         self._pause_reason: str = ""
         self._lease_holder: dict | None = None
+        self._lease_token: str | None = None
 
+        self._reboot_lock = threading.Lock()
         self._reboot_req_evt = threading.Event()
         self._reboot_done_evt = threading.Event()
         self._reboot_err: str | None = None
@@ -284,9 +287,9 @@ class SerialBrokerDaemon:
         except OSError:
             self._log_fh = None
 
-        self.log_file = disk_path
-        self.log_storage = "disk"
         with self._lock:
+            self.log_file = disk_path
+            self.log_storage = "disk"
             self._marks.clear()
             self._last_mark_offset = 0
             self._last_mark_label = ""
@@ -580,12 +583,21 @@ class SerialBrokerDaemon:
         timeout = float(req.get("timeout", DEFAULT_PAUSE_TIMEOUT))
         self._touch_activity()
 
+        lease_token = uuid.uuid4().hex
         with self._lock:
+            if self._lease_holder is not None:
+                holder = dict(self._lease_holder) if isinstance(self._lease_holder, dict) else self._lease_holder
+                conn.sendall(
+                    (json.dumps({"ok": False, "error": "Port already leased", "holder": holder}) + "\n").encode("utf-8")
+                )
+                return
             prev_lease_holder = self._lease_holder
+            prev_lease_token = self._lease_token
             prev_paused_until = self._paused_until
             prev_pause_reason = self._pause_reason
             prev_state = self._state
             self._lease_holder = {"pid": holder_pid, "reason": reason, "since": now_ts()}
+            self._lease_token = lease_token
             self._paused_until = time.monotonic() + timeout
             self._pause_reason = f"{reason} (pid={holder_pid})"
             self._close_serial_locked()
@@ -594,25 +606,26 @@ class SerialBrokerDaemon:
         self._broadcast_structured_state()
         if not self._not_connecting_evt.wait(timeout=4.0):
             with self._lock:
-                self._lease_holder = prev_lease_holder
-                self._paused_until = prev_paused_until
-                self._pause_reason = prev_pause_reason
-                self._state = prev_state
+                if self._lease_token == lease_token:
+                    self._lease_holder = prev_lease_holder
+                    self._lease_token = prev_lease_token
+                    self._paused_until = prev_paused_until
+                    self._pause_reason = prev_pause_reason
+                    self._state = prev_state
             self._wake_evt.set()
             self._broadcast_structured_state()
             conn.sendall(
                 (json.dumps({"ok": False, "error": "Broker busy establishing serial connection"}) + "\n").encode("utf-8")
             )
             return
-        time.sleep(0.08)
-        self._emit_meta(f"Paused for {reason} (pid={holder_pid})")
-
-        conn.sendall((json.dumps({"ok": True, "state": "leased"}) + "\n").encode("utf-8"))
 
         do_reset = False
         released_cleanly = False
-        conn.settimeout(timeout)
         try:
+            time.sleep(0.08)
+            self._emit_meta(f"Paused for {reason} (pid={holder_pid})")
+            conn.sendall((json.dumps({"ok": True, "state": "leased"}) + "\n").encode("utf-8"))
+            conn.settimeout(timeout)
             with suppress(Exception):
                 rel = read_json_line(conn)
                 if rel and rel.get("cmd") == "release_port":
@@ -620,24 +633,32 @@ class SerialBrokerDaemon:
                     do_reset = bool(rel.get("reset", False))
                     conn.sendall((json.dumps({"ok": True}) + "\n").encode("utf-8"))
         finally:
-            with self._lock:
-                self._lease_holder = None
-                self._paused_until = 0.0
-                self._pause_reason = ""
-                if self._state == "leased":
-                    self._state = "resuming"
-                if do_reset:
-                    self._reboot_err = None
-                    self._reboot_done_evt.clear()
-                    self._reboot_req_evt.set()
-                self._last_activity_mono = time.monotonic()
-            self._broadcast_structured_state()
-            if released_cleanly:
-                suffix = ", reset queued" if do_reset else ""
-                self._emit_meta(f"Resuming after {reason} (pid={holder_pid}{suffix})")
-            else:
-                self._emit_meta(f"Upload lease holder (pid={holder_pid}) disconnected unexpectedly; resuming immediately")
-            self._wake_evt.set()
+            cleared = False
+            with self._reboot_lock:
+                with self._lock:
+                    if self._lease_token == lease_token:
+                        cleared = True
+                        self._lease_holder = None
+                        self._lease_token = None
+                        self._paused_until = 0.0
+                        self._pause_reason = ""
+                        if self._state == "leased":
+                            self._state = "resuming"
+                        if do_reset:
+                            self._reboot_err = None
+                            self._reboot_done_evt.clear()
+                            self._reboot_req_evt.set()
+                        self._last_activity_mono = time.monotonic()
+            if cleared:
+                self._broadcast_structured_state()
+                if released_cleanly:
+                    suffix = ", reset queued" if do_reset else ""
+                    self._emit_meta(f"Resuming after {reason} (pid={holder_pid}{suffix})")
+                else:
+                    self._emit_meta(
+                        f"Upload lease holder (pid={holder_pid}) disconnected unexpectedly; resuming immediately"
+                    )
+                self._wake_evt.set()
 
     def _cmd_ping(self, _req: dict) -> dict:
         with self._lock:
@@ -670,30 +691,48 @@ class SerialBrokerDaemon:
         timeout = float(req.get("timeout", DEFAULT_PAUSE_TIMEOUT))
         reason = str(req.get("reason", "cli"))
         with self._lock:
+            if self._lease_holder is not None:
+                holder = dict(self._lease_holder) if isinstance(self._lease_holder, dict) else self._lease_holder
+                return {"ok": False, "error": f"Port is currently leased ({self._state})", "holder": holder}
+            prev_paused_until = self._paused_until
+            prev_pause_reason = self._pause_reason
+            prev_state = self._state
             self._paused_until = time.monotonic() + timeout
             self._pause_reason = reason
             self._close_serial_locked()
             self._state = "paused"
         self._wake_evt.set()
         self._broadcast_structured_state()
-        time.sleep(0.08)
+        if not self._not_connecting_evt.wait(timeout=4.0):
+            with self._lock:
+                if self._lease_holder is None:
+                    self._paused_until = prev_paused_until
+                    self._pause_reason = prev_pause_reason
+                    self._state = prev_state
+            self._wake_evt.set()
+            self._broadcast_structured_state()
+            return {"ok": False, "error": "Broker busy establishing serial connection"}
         self._emit_meta(f"Paused ({reason}; auto-resume in {int(timeout)}s)")
         return {"ok": True, "state": "paused"}
 
     def _cmd_resume(self, req: dict) -> dict:
         reason = str(req.get("reason", "cli"))
         do_reset = bool(req.get("reset", False))
-        with self._lock:
-            was_paused = self._paused_until > 0
-            self._paused_until = 0.0
-            self._pause_reason = ""
-            if self._state in ("paused", "leased"):
-                self._state = "resuming"
-            if do_reset:
-                self._reboot_err = None
-                self._reboot_done_evt.clear()
-                self._reboot_req_evt.set()
-            cur_state = self._state
+        with self._reboot_lock:
+            with self._lock:
+                if self._lease_holder is not None:
+                    holder = dict(self._lease_holder) if isinstance(self._lease_holder, dict) else self._lease_holder
+                    return {"ok": False, "error": f"Port is currently leased ({self._state})", "holder": holder}
+                was_paused = self._paused_until > 0
+                self._paused_until = 0.0
+                self._pause_reason = ""
+                if self._state in ("paused", "leased"):
+                    self._state = "resuming"
+                if do_reset:
+                    self._reboot_err = None
+                    self._reboot_done_evt.clear()
+                    self._reboot_req_evt.set()
+                cur_state = self._state
         self._broadcast_structured_state()
         if was_paused:
             suffix = ", reset queued" if do_reset else ""
@@ -733,17 +772,21 @@ class SerialBrokerDaemon:
                                 start_offset = 0
         self._emit_failover_notifications(failover_line, did_failover)
 
-        with self._lock:
-            if self._paused_until > 0 or self._lease_holder is not None:
-                return {"ok": False, "error": f"Monitor is currently busy ({self._state})"}
-            self._reboot_err = None
-            self._reboot_done_evt.clear()
-            self._reboot_req_evt.set()
-        self._wake_evt.set()
-        if not self._reboot_done_evt.wait(timeout=5.0):
-            return {"ok": False, "error": "Timed out waiting for broker to pulse RTS"}
-        if self._reboot_err:
-            return {"ok": False, "error": self._reboot_err}
+        with self._reboot_lock:
+            with self._lock:
+                if self._paused_until > 0 or self._lease_holder is not None:
+                    return {"ok": False, "error": f"Monitor is currently busy ({self._state})"}
+                self._reboot_err = None
+                self._reboot_done_evt.clear()
+                self._reboot_req_evt.set()
+            self._wake_evt.set()
+            if not self._reboot_done_evt.wait(timeout=5.0):
+                self._reboot_req_evt.clear()
+                return {"ok": False, "error": "Timed out waiting for broker to pulse RTS"}
+            with self._lock:
+                reboot_err = self._reboot_err
+        if reboot_err:
+            return {"ok": False, "error": reboot_err}
         captured = ""
         if capture_sec > 0:
             time.sleep(capture_sec)
@@ -814,6 +857,7 @@ class SerialBrokerDaemon:
                 self._paused_until = 0.0
                 self._pause_reason = ""
                 self._lease_holder = None
+                self._lease_token = None
                 if self._state in ("paused", "leased"):
                     self._state = "resuming"
             self._broadcast_structured_state()
@@ -885,13 +929,16 @@ class SerialBrokerDaemon:
             return ser, ever_connected, backoff, waited_for_upload_notice
         except Exception as exc:
             with self._lock:
-                self._state = "reconnecting"
+                should_reconnect = self._paused_until == 0 and self._lease_holder is None and not self._stop_evt.is_set()
+                if should_reconnect:
+                    self._state = "reconnecting"
             self._broadcast_structured_state()
-            if backoff >= 1.5:
-                self._emit_meta(f"Reconnect pending ({exc})")
-            self._wake_evt.wait(timeout=backoff)
-            self._wake_evt.clear()
-            backoff = min(backoff * 1.7, 3.0)
+            if should_reconnect:
+                if backoff >= 1.5:
+                    self._emit_meta(f"Reconnect pending ({exc})")
+                self._wake_evt.wait(timeout=backoff)
+                self._wake_evt.clear()
+                backoff = min(backoff * 1.7, 3.0)
             return None, ever_connected, backoff, waited_for_upload_notice
         finally:
             self._not_connecting_evt.set()
@@ -905,6 +952,7 @@ class SerialBrokerDaemon:
             self._subscribers.clear()
             self._close_serial_locked()
         for sub in subs:
+            sub.send_line(f"{BROKER_STOP_SENTINEL}\n")
             sub.close()
         if self._ctrl_sock is not None:
             with suppress(Exception):
@@ -978,9 +1026,11 @@ class SerialBrokerDaemon:
                     try:
                         self._emit_meta("Triggering hardware reset via RTS pulse")
                         pulse_rts_reset(ser)
-                        self._reboot_err = None
+                        with self._lock:
+                            self._reboot_err = None
                     except Exception as exc:
-                        self._reboot_err = str(exc)
+                        with self._lock:
+                            self._reboot_err = str(exc)
                     finally:
                         self._reboot_done_evt.set()
 
@@ -992,8 +1042,9 @@ class SerialBrokerDaemon:
                             self._close_serial_locked()
                             if self._paused_until == 0:
                                 self._state = "reconnecting"
+                        should_emit_drop = self._paused_until == 0 and not self._stop_evt.is_set()
                     self._broadcast_structured_state()
-                    if self._paused_until == 0 and not self._stop_evt.is_set():
+                    if should_emit_drop:
                         self._emit_meta(f"Serial link dropped ({exc}); reconnecting...")
                     continue
 

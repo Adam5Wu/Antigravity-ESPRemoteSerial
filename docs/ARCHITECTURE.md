@@ -25,7 +25,7 @@ flowchart LR
 
 ### Repository & Installed Bundle Layout
 
-Source checkouts mount Antigravity-PluginCommon as a git submodule at `shared/`. The registrar script `Register-Plugin.ps1` uses `Sync-PluginMirror` from shared PowerShell helpers to bundle plugin sources alongside the required runtime slices of shared JS, UI, and Python packages, excluding development screenshots and Python bytecode caches. Unpacked release zips built with the shared release builder flatten those same runtime files so standalone installs run with zero git or submodule dependencies.
+Source checkouts mount Antigravity-PluginCommon as a git submodule at `shared/`. The registrar script `Register-Plugin.ps1` uses `Sync-PluginBundleFiles` and `Write-RegisteredSidecarManifest` from shared PowerShell helpers to bundle plugin sources alongside the required runtime slices of shared JS, UI (`twoClickArm.js`, `sidecarClient.js`, `themeSync.js`), and Python packages, excluding development screenshots and Python bytecode caches. Unpacked release zips built with the shared release builder flatten those same runtime files (passing `-SharedInclude @('py/*.py')` or workflow `shared_include: 'py/*.py'` for Python helpers) so standalone installs run with zero git or submodule dependencies.
 
 ### Data Directory Resolution
 
@@ -54,7 +54,7 @@ Both the Node sidecar (`sidecars/monitor/paths.mjs`) and the Python CLI (`tools/
 - **HTTP API Surface** (`uiApi.mjs`): Serves static web assets via GET and exposes strict **POST**-only JSON endpoints (`/api/targets`, `/api/stream`, target CRUD, sort, connect, pin, detach, and action) with standardized error payloads (`{ ok: false, error, code }`). Target updates ride along inside `/api/stream` responses.
 - **Modular Browser UI** (`app.js` + `ui/`):
   - Native ES modules loaded from `index.html` with zero inline handlers.
-  - Transport and theme helpers (`ui/api.js`) wrap authenticated POST calls, toasts, and Light/Dark scheme updates.
+  - Transport and theme helpers (`ui/api.js`) wrap shared client/theme modules (`sidecarClient.js`, `themeSync.js`) alongside floating toast notifications.
   - Deterministic client-side sorter (`ui/sort.js`) handles IPv4 octet ordering, natural host collation, and nicknames.
   - Two-click destructive control registry (`ui/armControls.js`) delegates arm/confirm timers to `TwoClickArmController` in `shared/ui/twoClickArm.js`.
   - Log viewport (`ui/logView.js`) and header/drawer renderer (`ui/render.js`) manage bounded log buffers, incremental filter counters, pinned unread badges, and configuration forms, coordinated by `app.js` without periodic background polling while attached.
@@ -63,4 +63,4 @@ Both the Node sidecar (`sidecars/monitor/paths.mjs`) and the Python CLI (`tools/
 
 ## 4. Verification Architecture
 
-`tests/Run-ProgrammaticChecks.ps1` orchestrates independent verification suites in parallel using shared environment resolvers, enforcing total and per-suite wall-time budgets with slowest-first reporting. Offline and CI runs pass `-CiOnly` to substitute loopback mock transports cleanly without requiring an Antigravity host runtime.
+`tests/Run-ProgrammaticChecks.ps1` delegates parallel orchestration to `TestRunnerCore.ps1` (persistent PowerShell worker pool for `.ps1` suites plus bounded parallel Node/Python workers) alongside shared RAMDisk scratch (`TestRamScratch.ps1`) and encoding/docs checks (`Invoke-RepoEncodingAndDocsCheck.ps1`), enforcing slowest-first budgets. Both `BrowserUi` (headless Chromium CDP) and the Python/Node suites support deterministic `-Order` (`shuffle`, `reverse`, `canonical`), `-OrderSeed`, and `-NoRamTemp` flags, while `-CiOnly` is reserved for GitHub Actions CI.

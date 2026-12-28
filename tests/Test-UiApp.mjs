@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
-import { createAppSandbox, makeElement } from './helpers/app_harness.mjs';
+import { createAppSandbox, makeElement } from './lib/app_harness.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..');
@@ -911,6 +911,38 @@ registerOrderedTests(
     assert.equal(ctrlA.armed, false);
     assert.equal(ctrlB.armed, false);
     assert.equal(lblB.textContent, 'StopB');
+
+    // Empty-key disarm cancels the pending arm timer cleanly
+    let emptyDisarmed = 0;
+    let emptyConfirmed = 0;
+    const btnEmpty = makeElement('button', 'btn-empty');
+    const lblEmpty = makeElement('span', 'lbl-empty');
+    lblEmpty.textContent = 'StopE';
+    const ctrlEmpty = hooks.createTwoClickControl({
+      btn: btnEmpty,
+      labelEl: lblEmpty,
+      idleLabel: 'StopE',
+      armedLabel: 'ConfirmE',
+      idleAria: 'Stop E',
+      armedAria: 'Confirm E',
+      onDisarm: () => {
+        emptyDisarmed += 1;
+      },
+    });
+    ctrlEmpty.arm('', () => {
+      emptyConfirmed += 1;
+    });
+    assert.equal(ctrlEmpty.armed, true);
+    assert.equal(ctrlEmpty.armedKey, '');
+    ctrlEmpty.disarm();
+    assert.equal(ctrlEmpty.armed, false);
+    assert.equal(emptyDisarmed, 1);
+    assert.equal(emptyConfirmed, 0);
+    // Wait briefly to confirm no delayed auto-disarm or confirm fires after empty-key disarm
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(emptyDisarmed, 1);
+    assert.equal(emptyConfirmed, 0);
+    ctrlEmpty.destroy();
   } finally {
     cleanup();
   }

@@ -2,6 +2,7 @@
   "command": "node",
   "args": ["main.mjs"],
   "restart_policy": "always",
+  "env": {},
   "display_name": "Serial Monitor",
   "description": "Live multi-target client for shared RFC2217 and COM serial monitor brokers.",
   "has_web_ui": true,

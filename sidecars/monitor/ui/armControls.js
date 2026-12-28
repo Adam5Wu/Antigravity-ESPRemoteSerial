@@ -71,10 +71,10 @@ export function createArmControlsRegistry({
       armedAt: 0,
       armedKey: '',
       disarm() {
-        const wasArmed = ctrl.armed;
-        if (ctrl.armedKey && armController.isArmed(ctrl.armedKey)) {
+        if (!ctrl.armed) return;
+        if (armController.isArmed(ctrl.armedKey)) {
           armController.cancel(ctrl.armedKey, 'cancel');
-        } else if (wasArmed) {
+        } else {
           resetVisualState();
         }
       },

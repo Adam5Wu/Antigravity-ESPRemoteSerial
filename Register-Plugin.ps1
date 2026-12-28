@@ -50,15 +50,10 @@ if (-not [System.IO.File]::Exists($mirrorHelper)) {
 
 Assert-SafePluginRoot -PluginRoot $regDir -ExpectedPluginId 'serial-monitor' -AllowForce:$Force
 
-$utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
 $srcSidecarDir = Join-Path $srcRoot 'sidecars\monitor'
 $sidecarSrcPath = Join-Path $srcSidecarDir 'sidecar.json'
 if (-not [System.IO.File]::Exists($sidecarSrcPath)) {
     throw "Missing source sidecar manifest: '$sidecarSrcPath'"
-}
-$sidecarTemplate = ([System.IO.File]::ReadAllText($sidecarSrcPath, $utf8Strict)) | ConvertFrom-Json
-if ($null -eq $sidecarTemplate) {
-    throw "Parsed null JSON from '$sidecarSrcPath'."
 }
 
 $requiredSourceRelPaths = New-Object 'System.Collections.Generic.List[string]'
@@ -78,6 +73,8 @@ foreach ($req in @(
 $sharedRuntimeFiles = @(
     'shared\js\sidecarBootstrap.mjs',
     'shared\js\dataDir.mjs',
+    'shared\ui\sidecarClient.js',
+    'shared\ui\themeSync.js',
     'shared\ui\twoClickArm.js',
     'shared\py\antigravity_common\__init__.py',
     'shared\py\antigravity_common\data_dir.py'
@@ -111,36 +108,6 @@ $targetDesc = if ($LinkSource) {
 }
 else {
     "$regDir\sidecars\monitor\main.mjs (self-contained)"
-}
-
-$sidecarObj = [ordered]@{}
-foreach ($prop in $sidecarTemplate.PSObject.Properties) {
-    if ($prop.Name -eq 'args' -or $prop.Name -eq 'env') {
-        continue
-    }
-    $sidecarObj[$prop.Name] = $prop.Value
-}
-
-$sidecarEnv = [ordered]@{}
-if ($sidecarTemplate.PSObject.Properties['env'] -and $null -ne $sidecarTemplate.env) {
-    foreach ($ep in $sidecarTemplate.env.PSObject.Properties) {
-        if ($ep.Name -eq 'SERIAL_MONITOR_SCRIPT') {
-            continue
-        }
-        $sidecarEnv[$ep.Name] = $ep.Value
-    }
-}
-$sidecarEnv['SERIAL_MONITOR_SYNCED_AT'] = [DateTime]::UtcNow.ToString('o')
-
-$orderedSidecar = [ordered]@{}
-$orderedSidecar['command'] = if ($sidecarObj.Contains('command')) { $sidecarObj['command'] } else { 'node' }
-$orderedSidecar['args'] = [string[]]@($sidecarArgs)
-$orderedSidecar['restart_policy'] = if ($sidecarObj.Contains('restart_policy')) { $sidecarObj['restart_policy'] } else { 'always' }
-$orderedSidecar['env'] = $sidecarEnv
-foreach ($k in $sidecarObj.Keys) {
-    if ($k -notin @('command', 'args', 'restart_policy')) {
-        $orderedSidecar[$k] = $sidecarObj[$k]
-    }
 }
 
 $baseBundleFiles = @(
@@ -261,7 +228,12 @@ foreach ($optTop in $optionalFiles) {
     }
 }
 
-Write-TextAtomicUtf8NoBom -Path (Join-Path $regDir 'sidecars\monitor\sidecar.json') -Content (($orderedSidecar | ConvertTo-Json -Depth 8) + "`n")
+Write-RegisteredSidecarManifest `
+    -SourcePath $sidecarSrcPath `
+    -DestPath (Join-Path $regDir 'sidecars\monitor\sidecar.json') `
+    -CommandArgs $sidecarArgs `
+    -RemoveEnvKeys @('SERIAL_MONITOR_SCRIPT') `
+    -SyncTimestampEnvVar 'SERIAL_MONITOR_SYNCED_AT'
 
 [void](Test-PluginRegisteredLayout `
     -PluginRoot $regDir `

@@ -68,10 +68,14 @@ export class BrokerStreamManager {
     this._sweepTimer.unref?.();
   }
 
-  _markClientSeen(clientId, now = Date.now()) {
+  markClientSeen(clientId, now = Date.now()) {
     if (!clientId) return;
     this.knownClients.add(clientId);
     this.clientLastSeen.set(clientId, now);
+  }
+
+  _markClientSeen(clientId, now = Date.now()) {
+    this.markClientSeen(clientId, now);
   }
 
   _getReadCursor(clientId, targetKey) {
@@ -166,7 +170,7 @@ export class BrokerStreamManager {
 
     const isFirstSync = !this._baselinedClients.has(clientId);
     this._baselinedClients.add(clientId);
-    this._markClientSeen(clientId);
+    this.markClientSeen(clientId);
 
     for (const [key, b] of brokerByKey.entries()) {
       const session = this.sessions.get(key);
@@ -255,7 +259,7 @@ export class BrokerStreamManager {
   touchClientPresence(clientId) {
     if (!clientId) return;
     const now = Date.now();
-    this._markClientSeen(clientId, now);
+    this.markClientSeen(clientId, now);
     for (const session of this.sessions.values()) {
       session.refreshClientTimestamp(clientId, now);
     }
@@ -321,11 +325,11 @@ export class BrokerStreamManager {
     const key = canonicalTargetKey(targetKey);
     const session = this.sessions.get(key);
     if (!session) {
-      if (clientId) this._markClientSeen(clientId);
+      if (clientId) this.markClientSeen(clientId);
       return { detached: true };
     }
     if (clientId) {
-      this._markClientSeen(clientId);
+      this.markClientSeen(clientId);
       const entry = session.clients.get(clientId);
       if (entry?.activeView) {
         const exactLines = await this._queryBrokerLinesLogged(session.brokerInfo);
@@ -349,7 +353,7 @@ export class BrokerStreamManager {
     return { detached: true };
   }
 
-  async _snapshotActiveViewCursors(cid, exceptKey = null) {
+  async snapshotActiveViewCursors(cid, exceptKey = null) {
     if (!cid) return;
     for (const [otherKey, otherSess] of this.sessions.entries()) {
       if (exceptKey && otherKey === exceptKey) continue;
@@ -376,6 +380,10 @@ export class BrokerStreamManager {
     }
   }
 
+  async _snapshotActiveViewCursors(cid, exceptKey = null) {
+    return this.snapshotActiveViewCursors(cid, exceptKey);
+  }
+
   async _attachClientSession({ key, portUrl, baud, cid, pinned, activeView, spawnIfMissing }) {
     this.touchClientPresence(cid);
 
@@ -394,7 +402,7 @@ export class BrokerStreamManager {
     }
 
     if (activeView) {
-      await this._snapshotActiveViewCursors(cid, key);
+      await this.snapshotActiveViewCursors(cid, key);
       this.detachClientEverywhere(cid, key, { keepPinned: true });
     }
 

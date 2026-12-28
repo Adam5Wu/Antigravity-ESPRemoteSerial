@@ -12,11 +12,17 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $registerScript = Join-Path $repoRoot 'Register-Plugin.ps1'
-$envResolversPath = Join-Path $repoRoot 'shared\ps\TestEnvResolvers.ps1'
-if (-not [System.IO.File]::Exists($envResolversPath)) {
-    throw "Missing shared TestEnvResolvers.ps1 at '$envResolversPath'."
+$safeDeletePath = Join-Path $repoRoot 'shared\ps\SafeDelete.ps1'
+$cliResolversPath = Join-Path $repoRoot 'shared\test\TestCliResolvers.ps1'
+$testOrderPath = Join-Path $repoRoot 'shared\test\TestOrder.ps1'
+foreach ($reqHelper in @($safeDeletePath, $cliResolversPath, $testOrderPath)) {
+    if (-not [System.IO.File]::Exists($reqHelper)) {
+        throw "Missing shared helper at '$reqHelper'."
+    }
 }
-. $envResolversPath
+. $safeDeletePath
+. $cliResolversPath
+. $testOrderPath
 
 $passed = 0
 $failed = 0
@@ -130,6 +136,8 @@ try {
             'sidecars\monitor\sidecar.json',
             'shared\js\sidecarBootstrap.mjs',
             'shared\js\dataDir.mjs',
+            'shared\ui\sidecarClient.js',
+            'shared\ui\themeSync.js',
             'shared\ui\twoClickArm.js',
             'shared\py\antigravity_common\__init__.py',
             'shared\py\antigravity_common\data_dir.py'
@@ -319,6 +327,8 @@ try {
         Copy-Item -LiteralPath (Join-Path $repoRoot 'shared\ps\Mirror-PluginFiles.ps1') -Destination (Join-Path $mockSrc 'shared\ps\Mirror-PluginFiles.ps1') -Force
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\js\sidecarBootstrap.mjs'), '// boot', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\js\dataDir.mjs'), '// data', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\ui\sidecarClient.js'), '// client', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\ui\themeSync.js'), '// theme', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\ui\twoClickArm.js'), '// arm', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\py\antigravity_common\__init__.py'), '', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\py\antigravity_common\data_dir.py'), '# data_dir', $utf8NoBom)
@@ -359,6 +369,8 @@ try {
             'sidecars\monitor\paths.mjs',
             'sidecars\monitor\ui\api.js',
             'shared\js\sidecarBootstrap.mjs',
+            'shared\ui\sidecarClient.js',
+            'shared\ui\themeSync.js',
             'shared\ui\twoClickArm.js',
             'shared\py\antigravity_common\data_dir.py'
         )) {
@@ -398,7 +410,7 @@ try {
         $manifestObj = ([System.IO.File]::ReadAllText((Join-Path $repoRoot 'plugin.json'), $utf8Strict)) | ConvertFrom-Json
         $tagVer = "v$($manifestObj.version)"
 
-        & $buildRel -RepoRoot $repoRoot -TagName $tagVer -OutputDir $distOut | Out-Null
+        & $buildRel -RepoRoot $repoRoot -TagName $tagVer -OutputDir $distOut -SharedInclude @('py/*.py') | Out-Null
         $pluginIdVal = if ($manifestObj.PSObject.Properties['id'] -and $manifestObj.id) { [string]$manifestObj.id } else { [string]$manifestObj.name }
         $zipPath = Join-Path $distOut "$pluginIdVal-$tagVer.zip"
         Assert-True ([System.IO.File]::Exists($zipPath)) "Release zip missing: $zipPath"
@@ -411,6 +423,7 @@ try {
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir '.git'))) 'Release zip must not contain .git'
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir 'shared\.git'))) 'Release zip must not contain shared\.git'
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir 'shared\test'))) 'Release zip must not contain shared\test'
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $unpackedDir 'shared\ps\TestRamScratch.ps1'))) 'Release zip must not contain shared\ps\TestRamScratch.ps1'
 
         $standaloneDest = Join-Path $testRoot 'standalone_installed'
         & (Join-Path $unpackedDir 'Register-Plugin.ps1') -PluginRoot $standaloneDest | Out-Null
@@ -419,7 +432,10 @@ try {
         Assert-Equal $pycStandalone.Count 0 'Standalone installed bundle must contain zero __pycache__ or *.pyc files'
 
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $standaloneDest 'shared\test'))) 'Standalone bundle must not contain shared\test'
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ps\TestRamScratch.ps1'))) 'Standalone bundle must not contain shared\ps\TestRamScratch.ps1'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\js\sidecarBootstrap.mjs'))) 'Standalone bundle missing shared/js/sidecarBootstrap.mjs'
+        Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ui\sidecarClient.js'))) 'Standalone bundle missing shared/ui/sidecarClient.js'
+        Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ui\themeSync.js'))) 'Standalone bundle missing shared/ui/themeSync.js'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ui\twoClickArm.js'))) 'Standalone bundle missing shared/ui/twoClickArm.js'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\py\antigravity_common\data_dir.py'))) 'Standalone bundle missing shared/py/antigravity_common/data_dir.py'
 
@@ -432,7 +448,7 @@ try {
         }
     }
 
-    Invoke-OrderedTestCases -Cases @($registeredCases.ToArray()) -Salt 'Test-RegisterPlugin' -InvokeCase {
+    Invoke-OrderedTestCases -Cases @($registeredCases.ToArray()) -Salt 'Test-Registration' -InvokeCase {
         param($Case)
         try {
             & $Case.Body
@@ -447,12 +463,7 @@ try {
 }
 finally {
     if (Test-Path -LiteralPath $testRoot) {
-        Get-ChildItem -LiteralPath $testRoot -Recurse -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            if (($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                try { [System.IO.Directory]::Delete($_.FullName, $false) } catch {}
-            }
-        }
-        Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-DirectoryReparseSafe -Path $testRoot
     }
 }
 

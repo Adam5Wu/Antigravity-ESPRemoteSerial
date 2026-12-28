@@ -1,6 +1,7 @@
 {
   "name": "serial_monitor_sidecar",
   "version": "3.0.0",
+  "private": true,
   "type": "module",
   "description": "Shared RFC2217 & UART serial monitor client sidecar for Antigravity"
 }

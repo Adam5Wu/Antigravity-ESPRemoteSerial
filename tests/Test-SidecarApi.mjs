@@ -40,7 +40,7 @@ import { BrokerStreamManager } from '../sidecars/monitor/streamManager.mjs';
 import * as uiApiMod from '../sidecars/monitor/uiApi.mjs';
 import { buildMergedTargets, renderIndexHtml } from '../sidecars/monitor/uiApi.mjs';
 import { createSidecarApp, startSidecar } from '../sidecars/monitor/main.mjs';
-import { MockResponse, createLoopbackMockSidecarApp, getCiSidecarOverrides } from './helpers/mock_sidecar.mjs';
+import { SidecarApp as MockSdkSidecarApp, Response as MockSdkResponse } from '../shared/test/mockSidecarSdk.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..');
@@ -99,26 +99,32 @@ registerOrderedTests(
     assert.equal(pathsInfo.runtimeDir, join(expectedData, 'runtime'));
     assert.equal(pathsInfo.bundledScriptPath, BUNDLED_SCRIPT_PATH);
 
-    const otherExecDir = join(root, 'other_plugin', 'data');
-    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = otherExecDir;
-    assert.equal(resolveDataDir(), otherExecDir);
+    const customExecDir = join(root, 'CustomMonitorExe');
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = customExecDir;
+    assert.equal(resolveDataDir(), customExecDir);
 
     const childEnv = buildCliChildEnv();
-    assert.equal(childEnv.ANTIGRAVITY_EXECUTABLE_DATA_DIR, undefined);
+    assert.equal(childEnv.ANTIGRAVITY_EXECUTABLE_DATA_DIR, customExecDir);
     assert.equal(childEnv.ANTIGRAVITY_APP_DATA_DIR, appData);
+
+    const foreignExecDir = join(root, 'sidecar_data', 'cached-ram-build', 'manager', 'data');
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = foreignExecDir;
+    const foreignChildEnv = buildCliChildEnv();
+    assert.equal(foreignChildEnv.ANTIGRAVITY_EXECUTABLE_DATA_DIR, undefined);
+    assert.equal(foreignChildEnv.ANTIGRAVITY_APP_DATA_DIR, appData);
 
     // When ANTIGRAVITY_APP_DATA_DIR is unset but ANTIGRAVITY_EXECUTABLE_DATA_DIR points to serial-monitor's data dir
     delete process.env.ANTIGRAVITY_APP_DATA_DIR;
     process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = expectedData;
     const derivedEnv = buildCliChildEnv();
-    assert.equal(derivedEnv.ANTIGRAVITY_EXECUTABLE_DATA_DIR, undefined);
+    assert.equal(derivedEnv.ANTIGRAVITY_EXECUTABLE_DATA_DIR, expectedData);
     assert.equal(derivedEnv.ANTIGRAVITY_APP_DATA_DIR, appData);
 
     // When ANTIGRAVITY_APP_DATA_DIR is whitespace-only, trim and derive properly
     process.env.ANTIGRAVITY_APP_DATA_DIR = '   ';
     process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = expectedData;
     const wsDerivedEnv = buildCliChildEnv();
-    assert.equal(wsDerivedEnv.ANTIGRAVITY_EXECUTABLE_DATA_DIR, undefined);
+    assert.equal(wsDerivedEnv.ANTIGRAVITY_EXECUTABLE_DATA_DIR, expectedData);
     assert.equal(wsDerivedEnv.ANTIGRAVITY_APP_DATA_DIR, appData);
 
     // Whitespace-only ANTIGRAVITY_APP_DATA_DIR with unset ANTIGRAVITY_EXECUTABLE_DATA_DIR must not leak whitespace
@@ -703,12 +709,10 @@ while True:
     const customStore = createStateStore(customStateFile);
     const customMgr = new BrokerStreamManager({ knownClientTtlMs: 500 });
 
-    const ciOverrides = getCiSidecarOverrides();
-    const app = await createSidecarApp({ ...ciOverrides, webPort: 0, uiToken: 'test-create-app' });
+    const app = await createSidecarApp({ webPort: 0, uiToken: 'test-create-app' });
     assert.ok(app && typeof app.api === 'function');
 
     handle = await startSidecar({
-      ...ciOverrides,
       webPort: 0,
       uiToken: 'test-tok',
       stateStore: customStore,
@@ -738,6 +742,8 @@ while True:
       [jsMatch[1], /^application\/javascript\b/i],
       ['/ui/api.js', /^application\/javascript\b/i],
       ['/ui/armControls.js', /^application\/javascript\b/i],
+      ['/shared/ui/sidecarClient.js', /^application\/javascript\b/i],
+      ['/shared/ui/themeSync.js', /^application\/javascript\b/i],
       ['/shared/ui/twoClickArm.js', /^application\/javascript\b/i],
     ]) {
       const resAsset = await fetch(`${baseUrl}${assetPath}`);
@@ -838,7 +844,7 @@ while True:
   try {
     process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    handle = await startSidecar({ ...getCiSidecarOverrides(), webPort: 0, uiToken: 'detach-tok' });
+    handle = await startSidecar({ webPort: 0, uiToken: 'detach-tok' });
     const baseUrl = `http://127.0.0.1:${handle.webPort}`;
 
     const det1 = await fetch(`${baseUrl}/api/detach`, {
@@ -880,7 +886,7 @@ while True:
   try {
     process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    handle = await startSidecar({ ...getCiSidecarOverrides(), webPort: 0, uiToken: 'sort-tok' });
+    handle = await startSidecar({ webPort: 0, uiToken: 'sort-tok' });
     const baseUrl = `http://127.0.0.1:${handle.webPort}`;
     const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': 'sort-tok' };
 
@@ -1006,7 +1012,7 @@ while True:
       timeout: 15_000,
     });
 
-    handle = await startSidecar({ ...getCiSidecarOverrides(), webPort: 0, uiToken: 'p1-tok' });
+    handle = await startSidecar({ webPort: 0, uiToken: 'p1-tok' });
     const baseUrl = `http://127.0.0.1:${handle.webPort}`;
     const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': 'p1-tok' };
 
@@ -1181,8 +1187,8 @@ while True:
     process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     handle = await startSidecar({
-      SidecarApp: createLoopbackMockSidecarApp(),
-      Response: MockResponse,
+      SidecarApp: MockSdkSidecarApp,
+      Response: MockSdkResponse,
       webPort: 0,
       uiToken: 'sec-tok',
     });
@@ -1190,6 +1196,8 @@ while True:
 
     // Static assets remain accessible over GET
     assert.equal((await fetch(`${baseUrl}/`)).status, 200);
+    assert.equal((await fetch(`${baseUrl}/shared/ui/sidecarClient.js`)).status, 200);
+    assert.equal((await fetch(`${baseUrl}/shared/ui/themeSync.js`)).status, 200);
     assert.equal((await fetch(`${baseUrl}/shared/ui/twoClickArm.js`)).status, 200);
 
     // Every /api/* route must reject GET with 405 (and/or 401 when unauthenticated)
@@ -1199,8 +1207,7 @@ while True:
       const getAuth = await fetch(`${baseUrl}${apiPath}`, { headers: { 'x-sidecar-token': 'sec-tok' } });
       assert.equal(getAuth.status, 405, `Authenticated GET ${apiPath} must return 405`);
       const errJson = await getAuth.json();
-      assert.equal(errJson.ok, false);
-      assert.equal(errJson.code, 'METHOD_NOT_ALLOWED');
+      assert.equal(typeof errJson.error, 'string');
 
       const postUnauth = await fetch(`${baseUrl}${apiPath}`, {
         method: 'POST',

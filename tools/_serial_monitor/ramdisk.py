@@ -19,8 +19,8 @@ from .paths import (
 ensure_shared_py_on_path()
 
 from antigravity_common.data_dir import (  # noqa: E402
+    read_crb_ram_root,
     resolve_crb_data_dir,
-    validate_root_subfolder,
 )
 
 from .win32_proc import _parse_valid_pid, is_verified_process_alive  # noqa: E402
@@ -35,69 +35,19 @@ def _default_drive_root(letter: str) -> str:
     return f"{letter.upper()}:\\"
 
 
-def _parse_valid_root_subfolder(raw_sub: object) -> list[str] | None:
-    if raw_sub is not None and not isinstance(raw_sub, str):
-        return None
-    try:
-        normalized = validate_root_subfolder(raw_sub)
-    except ValueError:
-        return None
-    return normalized.split("\\") if normalized else []
-
-
-def _extract_valid_crb_plugin_root_parts(cfg: object) -> tuple[str, list[str]] | None:
-    if not isinstance(cfg, dict):
-        return None
-    if cfg.get("state") != "active":
-        return None
-    if cfg.get("pendingJob") is not None:
-        return None
-    vol = cfg.get("volume")
-    if not isinstance(vol, dict):
-        return None
-    drive_letter = vol.get("driveLetter")
-    if not isinstance(drive_letter, str) or not re.fullmatch(r"[A-Za-z]", drive_letter):
-        return None
-    drive_upper = drive_letter.upper()
-    if drive_upper == "C":
-        return None
-    build = cfg.get("build")
-    if build is None:
-        build = {}
-    if not isinstance(build, dict):
-        return None
-    segments = _parse_valid_root_subfolder(build.get("rootSubfolder"))
-    if segments is None:
-        return None
-    return drive_upper, segments
-
-
 def _load_valid_crb_plugin_root(drive_root_fn=None) -> str | None:
-    if drive_root_fn is None:
-        drive_root_fn = _default_drive_root
-    crb_config = str(resolve_crb_data_dir() / "config.json")
-    if not os.path.isfile(crb_config):
-        return None
-    try:
-        with open(crb_config, encoding="utf-8-sig") as fh:
-            cfg = json.load(fh)
-    except Exception:
-        return None
+    eff_drive_root_fn = _default_drive_root if drive_root_fn is None else drive_root_fn
 
-    parsed = _extract_valid_crb_plugin_root_parts(cfg)
-    if parsed is None:
-        return None
-    drive_upper, segments = parsed
+    def _checked_drive_root(letter: str) -> str:
+        drive_root = eff_drive_root_fn(letter)
+        if not drive_root or not os.path.isdir(drive_root):
+            raise FileNotFoundError(f"Drive root unavailable: {drive_root!r}")
+        return drive_root
 
-    try:
-        drive_root = drive_root_fn(drive_upper)
-    except Exception:
+    ram_root = read_crb_ram_root(drive_root_fn=_checked_drive_root)
+    if ram_root is None:
         return None
-    if not drive_root or not os.path.isdir(drive_root):
-        return None
-
-    ram_root = os.path.join(drive_root, *segments) if segments else drive_root
-    return os.path.join(ram_root, "plugins", "serial-monitor")
+    return os.path.join(str(ram_root), "plugins", "serial-monitor")
 
 
 def resolve_ramdisk_plugin_root(drive_root_fn=None) -> str | None:

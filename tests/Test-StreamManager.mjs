@@ -10,7 +10,6 @@ import { fileURLToPath } from 'node:url';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 import { ensureBroker, findActiveBroker } from '../sidecars/monitor/brokerIpc.mjs';
 import { startSidecar } from '../sidecars/monitor/main.mjs';
-import { getCiSidecarOverrides } from './helpers/mock_sidecar.mjs';
 import { discoverPythonExecutable } from '../sidecars/monitor/paths.mjs';
 import {
   BROKER_REPLAY_END_SENTINEL,
@@ -425,7 +424,7 @@ while True:
       timeout: 15_000,
     });
 
-    handle = await startSidecar({ ...getCiSidecarOverrides(), webPort: 0, uiToken: 'pin-tok' });
+    handle = await startSidecar({ webPort: 0, uiToken: 'pin-tok' });
     const baseUrl = `http://127.0.0.1:${handle.webPort}`;
     const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': 'pin-tok' };
 
@@ -653,7 +652,7 @@ while True:
     await emitLines(socketsA, ['hist-1', 'hist-2', 'hist-3', 'hist-4', 'hist-5']);
     await waitForBrokerLines(keyA, 5);
 
-    handle = await startSidecar({ ...getCiSidecarOverrides(), webPort: 0, uiToken: 'e2e-tok' });
+    handle = await startSidecar({ webPort: 0, uiToken: 'e2e-tok' });
     const baseUrl = `http://127.0.0.1:${handle.webPort}`;
     const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': 'e2e-tok' };
 
@@ -971,14 +970,14 @@ while True:
       },
     },
     {
-      name: 'TTL eviction (_markClientSeen, _sweepIdleSessions) & closeAll() on BrokerStreamManager',
+      name: 'TTL eviction (markClientSeen, _sweepIdleSessions) & closeAll() on BrokerStreamManager',
       fn: () => {
   const key = 'rfc2217://127.0.0.1:54391';
   const portUrl = `${key}?ign_set_control`;
   const ttlMgr = new BrokerStreamManager({ knownClientTtlMs: 100, clientLeaseTtlMs: 50 });
   try {
     const t0 = Date.now();
-    ttlMgr._markClientSeen('c_inactive', t0 - 500);
+    ttlMgr.markClientSeen('c_inactive', t0 - 500);
     ttlMgr._setReadCursor('c_inactive', key, { brokerPid: 1, seenLinesLogged: 0 });
     ttlMgr.syncClientReadBaselines('c_sync', [{ target_key: key, pid: 1, lines_logged: 1 }]);
     ttlMgr.clientLastSeen.set('c_sync', t0 - 500);

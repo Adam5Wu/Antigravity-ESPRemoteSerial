@@ -101,10 +101,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-ProgrammaticChec
 
 Supported flags:
 
-- **`-Only <suites>`**: Comma-separated list of sub-suites (`EncodingAndSyntax`, `Registration`, `PythonCore`, `PythonRamdisk`, `SidecarApi`, `StreamManager`, `UiApp`, `Lint`, or group aliases `Python`, `Sidecar`).
-- **`-Sequential`** (alias `-Serial`): Disable parallel sub-suite execution.
-- **`-CiOnly`**: Run sidecar API/stream suites against the loopback HTTP mock without requiring a local Antigravity runtime.
-- **`-QuietPass` / `-JsonReport <path>`**: Suppress verbose logs on passing suites and write structured timing telemetry.
+- `-Only <suites>`: Comma-separated list of sub-suites (EncodingAndSyntax, Registration, PythonCore, PythonRamdisk, SidecarApi, StreamManager, UiApp, BrowserUi, Lint, or aliases Python, Sidecar).
+- `-Order <mode>` / `-OrderSeed <int>`: Controls intra-file test ordering (shuffle, reverse, or canonical; defaults to shuffle with an auto-generated replay seed).
+- `-NoRamTemp`: Disables automatic CRB RAMDisk scratch redirection and keeps system temporary directories.
+- `-MaxWorkers <int>` (or `AGY_TEST_MAX_WORKERS`): Overrides automatic CPU/SMT-aware parallel worker sizing.
+- `-Sequential` (alias `-Serial`): Disables parallel sub-suite execution; reserved strictly for triaging or reproducing failures rather than routine verification.
+- `-CiOnly`: Reserved for GitHub Actions CI (`windows-latest`) to restrict execution to host-independent suites; local development runs the full suite by default.
+- `-QuietPass` / `-JsonReport <path>`: Suppresses verbose logs on passing suites and writes structured timing telemetry.
+
+Performance targets enforce at most 60 s per sub-suite in parallel (45 s when timed in isolation during optimization) and a 180 s soft total limit (exempt when average parallel utilization exceeds 85%).
 
 ---
 
@@ -119,11 +124,25 @@ Supported flags:
 
 ## Uninstall
 
-Stop any active serial monitor brokers first, then remove the installed plugin directory and (optionally) persisted sidecar state:
+Stop any active serial monitor brokers first. If you registered with `-LinkSource`, unlink the `tools` directory junction safely before deleting the plugin directory (or re-run `Register-Plugin.ps1` in copy mode first) so PowerShell never recurses into your source checkout:
 
 ```powershell
-& "$HOME\.platformio\penv\Scripts\python.exe" "$HOME\.gemini\config\plugins\serial-monitor\tools\serial_monitor.py" stop --all
-Remove-Item -LiteralPath "$HOME\.gemini\config\plugins\serial-monitor" -Recurse -Force
+$pluginRoot = "$HOME\.gemini\config\plugins\serial-monitor"
+$py = "$HOME\.platformio\penv\Scripts\python.exe"
+if (Test-Path -LiteralPath (Join-Path $pluginRoot 'tools\serial_monitor.py')) {
+    & $py (Join-Path $pluginRoot 'tools\serial_monitor.py') stop --all
+}
+$toolsDir = Join-Path $pluginRoot 'tools'
+if (Test-Path -LiteralPath $toolsDir) {
+    $toolsItem = Get-Item -LiteralPath $toolsDir -Force
+    if (($toolsItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        [System.IO.Directory]::Delete($toolsDir, $false)
+    }
+}
+if (Test-Path -LiteralPath $pluginRoot) {
+    Get-ChildItem -LiteralPath $pluginRoot -Force | Remove-Item -Recurse -Force
+    [System.IO.Directory]::Delete($pluginRoot, $false)
+}
 ```
 
 ---
