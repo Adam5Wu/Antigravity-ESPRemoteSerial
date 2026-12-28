@@ -73,6 +73,7 @@ foreach ($req in @(
 $sharedRuntimeFiles = @(
     'shared\js\sidecarBootstrap.mjs',
     'shared\js\dataDir.mjs',
+    'shared\js\classicUiBundle.mjs',
     'shared\ui\sidecarClient.js',
     'shared\ui\themeSync.js',
     'shared\ui\twoClickArm.js',

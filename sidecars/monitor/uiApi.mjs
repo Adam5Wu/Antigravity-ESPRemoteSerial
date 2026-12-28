@@ -4,6 +4,7 @@
 
 import { readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { buildClassicUiBundle, createClassicUiBundleServer } from '../../shared/js/classicUiBundle.mjs';
 import { jsonError } from '../../shared/js/sidecarBootstrap.mjs';
 import { indexActiveBrokersByKey, listActiveBrokers } from './brokerIpc.mjs';
 import { serializeBrokerInfo } from './session.mjs';
@@ -19,15 +20,6 @@ import {
 
 const STATIC_ASSETS = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8', false],
-  '/app.js': ['app.js', 'application/javascript; charset=utf-8', false],
-  '/ui/api.js': ['ui/api.js', 'application/javascript; charset=utf-8', false],
-  '/ui/sort.js': ['ui/sort.js', 'application/javascript; charset=utf-8', false],
-  '/ui/armControls.js': ['ui/armControls.js', 'application/javascript; charset=utf-8', false],
-  '/ui/logView.js': ['ui/logView.js', 'application/javascript; charset=utf-8', false],
-  '/ui/render.js': ['ui/render.js', 'application/javascript; charset=utf-8', false],
-  '/shared/ui/twoClickArm.js': ['ui/twoClickArm.js', 'application/javascript; charset=utf-8', true],
-  '/shared/ui/sidecarClient.js': ['ui/sidecarClient.js', 'application/javascript; charset=utf-8', true],
-  '/shared/ui/themeSync.js': ['ui/themeSync.js', 'application/javascript; charset=utf-8', true],
 };
 
 const BOOT_ASSET_VERSION = Date.now().toString(36);
@@ -49,11 +41,17 @@ function getAssetVersion(webRoot, filename) {
   }
 }
 
-export function renderIndexHtml(webRoot) {
+export function renderIndexHtml(webRoot, appVersion = null) {
+  const resolvedVersion =
+    appVersion ??
+    buildClassicUiBundle({
+      entryPath: join(webRoot, 'app.js'),
+      allowedRoots: [webRoot, resolve(webRoot, '..', '..', 'shared', 'ui')],
+    }).hash;
   const html = readFileSync(join(webRoot, 'index.html'), 'utf-8');
   return html
     .replace('href="/styles.css"', `href="/styles.css?v=${getAssetVersion(webRoot, 'styles.css')}"`)
-    .replace('src="/app.js"', `src="/app.js?v=${getAssetVersion(webRoot, 'app.js')}"`);
+    .replace('src="/app.js"', `src="/app.js?v=${resolvedVersion}"`);
 }
 
 export async function buildMergedTargets({ stateStore, streamManager, clientId = null, activeBrokers = null }) {
@@ -104,12 +102,27 @@ export async function buildMergedTargets({ stateStore, streamManager, clientId =
 
 export function registerUiApi(app, { webRoot, stateStore, streamManager, Response: ResponseCtor = FallbackResponse }) {
   const sharedRoot = resolve(webRoot, '..', '..', 'shared');
+  const bundleServer = createClassicUiBundleServer({
+    entryPath: join(webRoot, 'app.js'),
+    allowedRoots: [webRoot, join(sharedRoot, 'ui')],
+    watchMtimes: true,
+  });
 
   app.page('/', () =>
-    new ResponseCtor(renderIndexHtml(webRoot), {
+    new ResponseCtor(renderIndexHtml(webRoot, bundleServer.getVersion()), {
       contentType: 'text/html; charset=utf-8',
       headers: { 'Cache-Control': 'no-store' },
     })
+  );
+
+  app.api(
+    '/app.js',
+    () =>
+      new ResponseCtor(bundleServer.getBundle().code, {
+        contentType: 'application/javascript; charset=utf-8',
+        headers: { 'Cache-Control': 'no-store' },
+      }),
+    'GET'
   );
 
   for (const [route, [relPath, contentType, isShared]] of Object.entries(STATIC_ASSETS)) {

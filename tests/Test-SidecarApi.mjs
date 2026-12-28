@@ -6,6 +6,7 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 import {
@@ -730,21 +731,17 @@ while True:
 
     const html = await resRoot.text();
     const cssMatch = /href="(\/styles\.css\?v=([a-z0-9]+))"/i.exec(html);
-    const jsMatch = /src="(\/app\.js\?v=([a-z0-9]+))"/i.exec(html);
+    const jsMatch = /<script\b[^>]*\bsrc="(\/app\.js\?v=([a-z0-9]+))"[^>]*>/i.exec(html);
     assert.ok(cssMatch, 'index HTML must inject ?v= query string on /styles.css');
-    assert.ok(jsMatch, 'index HTML must inject ?v= query string on /app.js');
+    assert.ok(jsMatch, 'index HTML must inject ?v= query string on classic <script src="/app.js">');
+    assert.ok(!/\btype=["']?module\b/i.test(html), 'index HTML must not contain type="module"');
     assert.equal(renderIndexHtml(join(REPO_ROOT, 'sidecars', 'monitor')), html);
 
-    for (const [assetPath, expectedCt] of [
-      ['/styles.css', /^text\/css\b/i],
-      [cssMatch[1], /^text\/css\b/i],
-      ['/app.js', /^application\/javascript\b/i],
-      [jsMatch[1], /^application\/javascript\b/i],
-      ['/ui/api.js', /^application\/javascript\b/i],
-      ['/ui/armControls.js', /^application\/javascript\b/i],
-      ['/shared/ui/sidecarClient.js', /^application\/javascript\b/i],
-      ['/shared/ui/themeSync.js', /^application\/javascript\b/i],
-      ['/shared/ui/twoClickArm.js', /^application\/javascript\b/i],
+    for (const [assetPath, expectedCt, isJs] of [
+      ['/styles.css', /^text\/css\b/i, false],
+      [cssMatch[1], /^text\/css\b/i, false],
+      ['/app.js', /^application\/javascript\b/i, true],
+      [jsMatch[1], /^application\/javascript\b/i, true],
     ]) {
       const resAsset = await fetch(`${baseUrl}${assetPath}`);
       assert.equal(resAsset.status, 200);
@@ -752,6 +749,20 @@ while True:
       assert.match(resAsset.headers.get('content-type') || '', expectedCt);
       const body = await resAsset.text();
       assert.ok(body.length > 0);
+      if (isJs) {
+        new vm.Script(body, { filename: assetPath });
+      }
+    }
+
+    for (const legacyModulePath of [
+      '/ui/api.js',
+      '/ui/armControls.js',
+      '/shared/ui/sidecarClient.js',
+      '/shared/ui/themeSync.js',
+      '/shared/ui/twoClickArm.js',
+    ]) {
+      const resLegacy = await fetch(`${baseUrl}${legacyModulePath}`);
+      assert.equal(resLegacy.status, 404, `Legacy ESM route ${legacyModulePath} must return 404`);
     }
   } finally {
     if (handle) {
@@ -1194,11 +1205,11 @@ while True:
     });
     const baseUrl = `http://127.0.0.1:${handle.webPort}`;
 
-    // Static assets remain accessible over GET
+    // Static assets remain accessible over GET; legacy /shared/ui/*.js routes are 404
     assert.equal((await fetch(`${baseUrl}/`)).status, 200);
-    assert.equal((await fetch(`${baseUrl}/shared/ui/sidecarClient.js`)).status, 200);
-    assert.equal((await fetch(`${baseUrl}/shared/ui/themeSync.js`)).status, 200);
-    assert.equal((await fetch(`${baseUrl}/shared/ui/twoClickArm.js`)).status, 200);
+    assert.equal((await fetch(`${baseUrl}/styles.css`)).status, 200);
+    assert.equal((await fetch(`${baseUrl}/app.js`)).status, 200);
+    assert.equal((await fetch(`${baseUrl}/shared/ui/sidecarClient.js`)).status, 404);
 
     // Every /api/* route must reject GET with 405 (and/or 401 when unauthenticated)
     for (const apiPath of ['/api/targets', '/api/stream', '/api/connect', '/api/targets/save', '/api/targets/sort']) {
