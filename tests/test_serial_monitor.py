@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from contextlib import redirect_stderr, redirect_stdout, suppress
 from unittest import mock
 
@@ -883,7 +884,7 @@ class SerialMonitorCoreTests(_SerialMonitorTestBase):
 
             # Token mismatch in cleanup must not clear a newer lease holder
             with daemon._lock:
-                daemon._lease_token = "different-token"
+                daemon._lease_token = uuid.uuid4().hex
                 daemon._lease_holder = {"pid": 303, "reason": "esptool-c", "since": "now"}
             s1_client.sendall(b'{"cmd":"release_port","reset":false}\n')
             rel1 = json.loads(self._read_socket_until(s1_client, "\n").splitlines()[0])
@@ -903,7 +904,7 @@ class SerialMonitorCoreTests(_SerialMonitorTestBase):
         daemon = daemon_mod.SerialBrokerDaemon("rfc2217://127.0.0.1:44447?ign_set_control", 74880, log_path)
         with daemon._lock:
             daemon._lease_holder = {"pid": 777, "reason": "esptool", "since": "now"}
-            daemon._lease_token = "tok-777"
+            daemon._lease_token = uuid.uuid4().hex
             daemon._paused_until = time.monotonic() + 60.0
             daemon._pause_reason = "esptool (pid=777)"
             daemon._state = "leased"
