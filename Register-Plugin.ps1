@@ -73,6 +73,7 @@ foreach ($req in @(
 $sharedRuntimeFiles = @(
     'shared\js\sidecarBootstrap.mjs',
     'shared\js\dataDir.mjs',
+    'shared\js\fsAtomic.mjs',
     'shared\js\classicUiBundle.mjs',
     'shared\ui\sidecarClient.js',
     'shared\ui\themeSync.js',
@@ -218,14 +219,6 @@ if (-not $hasSrcDocs) {
     $destDocsDir = Join-Path $regDir 'docs'
     if (Test-Path -LiteralPath $destDocsDir) {
         Remove-DirectoryReparseSafe -Path $destDocsDir
-    }
-}
-
-foreach ($optTop in $optionalFiles) {
-    $srcTop = Join-Path $srcRoot $optTop
-    $dstTop = Join-Path $regDir $optTop
-    if ((-not [System.IO.File]::Exists($srcTop)) -and [System.IO.File]::Exists($dstTop)) {
-        Remove-Item -LiteralPath $dstTop -Force
     }
 }
 

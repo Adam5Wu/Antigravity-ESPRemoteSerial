@@ -241,9 +241,11 @@ def stop_monitor_entry(mon: dict) -> bool:
     if not is_verified_process_alive(pid, start_ft):
         if state_file:
             remove_state_file_if_owned(state_file, pid, start_ft)
+        removed_ram_lock = False
         if isinstance(ram_lock_file, str) and ram_lock_file:
-            remove_ram_lock_if_owned(ram_lock_file, pid, start_ft)
-        notify_cached_ram_build(async_fire=False)
+            removed_ram_lock = remove_ram_lock_if_owned(ram_lock_file, pid, start_ft)
+        if removed_ram_lock or mon.get("log_storage") == "ramdisk":
+            notify_cached_ram_build(async_fire=False)
         return True
     return terminated
 

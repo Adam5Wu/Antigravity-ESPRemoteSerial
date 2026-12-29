@@ -9,12 +9,13 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
+import { getAntigravityAppDataDir } from '../shared/js/dataDir.mjs';
+import { writeJsonAtomicSync } from '../shared/js/fsAtomic.mjs';
 import {
   BUNDLED_SCRIPT_PATH,
   _resetPythonDiscoveryCacheForTest,
   buildCliChildEnv,
   discoverPythonExecutable,
-  resolveAppDataDir,
   resolveBrokerPaths,
   resolveDataDir,
 } from '../sidecars/monitor/paths.mjs';
@@ -36,7 +37,7 @@ import {
   indexActiveBrokersByKey,
   listActiveBrokers,
 } from '../sidecars/monitor/brokerIpc.mjs';
-import { createStateStore, writeAtomicJson } from '../sidecars/monitor/stateStore.mjs';
+import { createStateStore } from '../sidecars/monitor/stateStore.mjs';
 import { BrokerStreamManager } from '../sidecars/monitor/streamManager.mjs';
 import * as uiApiMod from '../sidecars/monitor/uiApi.mjs';
 import { buildMergedTargets, renderIndexHtml } from '../sidecars/monitor/uiApi.mjs';
@@ -79,7 +80,7 @@ registerOrderedTests(
   test,
   [
     {
-      name: 'paths.mjs: resolveAppDataDir / resolveDataDir / buildCliChildEnv / sync resolveBrokerPaths / async discoverPythonExecutable',
+      name: 'paths.mjs: getAntigravityAppDataDir / resolveDataDir / buildCliChildEnv / sync resolveBrokerPaths / async discoverPythonExecutable',
       fn: async () => {
   const { root, appData } = createTempEnv();
   const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
@@ -90,7 +91,7 @@ registerOrderedTests(
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     delete process.env.SERIAL_MONITOR_PYTHON;
 
-    assert.equal(resolveAppDataDir(), appData);
+    assert.equal(getAntigravityAppDataDir(), appData);
     const expectedData = join(appData, 'sidecar_data', 'serial-monitor', 'monitor', 'data');
     assert.equal(resolveDataDir(), expectedData);
 
@@ -132,7 +133,7 @@ registerOrderedTests(
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     process.env.ANTIGRAVITY_APP_DATA_DIR = '  \t  ';
     const wsDefaultEnv = buildCliChildEnv();
-    assert.equal(wsDefaultEnv.ANTIGRAVITY_APP_DATA_DIR, resolveAppDataDir());
+    assert.equal(wsDefaultEnv.ANTIGRAVITY_APP_DATA_DIR, getAntigravityAppDataDir());
 
     // Async discoverPythonExecutable deduplicates concurrent cold-start probes and honors SERIAL_MONITOR_PYTHON override
     _resetPythonDiscoveryCacheForTest();
@@ -1164,8 +1165,8 @@ while True:
     const atomicDir = join(root, 'atomic_test');
     const blockingTarget = join(atomicDir, 'existing_dir');
     mkdirSync(blockingTarget, { recursive: true });
-    assert.throws(() => writeAtomicJson(blockingTarget, { ok: true }));
-    const leftovers = readdirSync(atomicDir).filter((n) => n.endsWith('.tmp')).length;
+    assert.throws(() => writeJsonAtomicSync(blockingTarget, { ok: true }));
+    const leftovers = readdirSync(atomicDir).filter((n) => n.includes('.tmp.')).length;
     assert.equal(leftovers, 0);
   } finally {
     if (handle) await handle.close();
@@ -1284,7 +1285,7 @@ while True:
     process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     const pyCase1 = JSON.parse(queryPy({ ...process.env }));
-    assert.equal(resolveAppDataDir().toLowerCase(), pyCase1.app.toLowerCase());
+    assert.equal(getAntigravityAppDataDir().toLowerCase(), pyCase1.app.toLowerCase());
     assert.equal(resolveDataDir().toLowerCase(), pyCase1.data.toLowerCase());
 
     // Case 2: Own ANTIGRAVITY_EXECUTABLE_DATA_DIR set while ANTIGRAVITY_APP_DATA_DIR unset

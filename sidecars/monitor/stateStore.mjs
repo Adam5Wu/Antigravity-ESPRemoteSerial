@@ -2,9 +2,9 @@
  * Per-instance persisted state store (`state.json`) with atomic writes and target bookmark CRUD.
  */
 
-import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { writeJsonAtomicSync } from '../../shared/js/fsAtomic.mjs';
 import { resolveDataDir } from './paths.mjs';
 import {
   DEFAULT_BAUD,
@@ -14,22 +14,6 @@ import {
   normalizeSortConfig,
   normalizeTargetInput,
 } from './targets.mjs';
-
-export function writeAtomicJson(filePath, value) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  try {
-    writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf-8');
-    renameSync(tmp, filePath);
-  } catch (err) {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // Best-effort temp cleanup
-    }
-    throw err;
-  }
-}
 
 function loadPersistedStateFrom(stateFile) {
   const fallback = {
@@ -133,7 +117,7 @@ export function createStateStore(stateFile = join(resolveDataDir(), 'state.json'
   function save() {
     const data = load();
     try {
-      writeAtomicJson(stateFile, data);
+      writeJsonAtomicSync(stateFile, data, { ensureDir: true });
     } catch (err) {
       console.error('[serial_monitor] Failed to persist state.json:', err.message);
     }

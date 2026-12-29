@@ -1,8 +1,8 @@
 /**
  * Sidecar HTTP API helpers, host theme synchronization, and floating toast notifications.
  */
-export { apiFetch, apiJson, apiPost } from '../../../shared/ui/sidecarClient.js';
-export { observeThemeScheme, syncThemeScheme } from '../../../shared/ui/themeSync.js';
+export { apiFetch, apiPost } from '../../../shared/ui/sidecarClient.js';
+export { observeThemeScheme } from '../../../shared/ui/themeSync.js';
 
 export function hideToast($, state, env = globalThis) {
   const clearT = env.clearTimeout || clearTimeout;

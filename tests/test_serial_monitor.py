@@ -1083,6 +1083,206 @@ class SerialMonitorCoreTests(_SerialMonitorTestBase):
                 daemon._log_fh.close()
             srv.close()
 
+    def test_connect_is_synthetic_probe_guard_and_non_dict_lease_fail_closed(self) -> None:
+        log_path = os.path.join(self.tmp_root, "lease_guard_probe.log")
+        daemon = daemon_mod.SerialBrokerDaemon("rfc2217://127.0.0.1:44451?ign_set_control", 74880, log_path)
+
+        # 1. Active real TCP lease with pid == 0 (has _lease_token) must NOT be wiped by _connect_serial_if_needed
+        real_tok = uuid.uuid4().hex
+        with daemon._lock:
+            daemon._lease_holder = {"pid": 0, "reason": "esptool-tcp", "since": "now"}
+            daemon._lease_token = real_tok
+            daemon._state = "leased"
+        with mock.patch.object(daemon_mod, "open_serial_passive", side_effect=OSError("port busy")):
+            ser, *_ = daemon._connect_serial_if_needed(False, 0.15, True)
+        self.assertIsNone(ser)
+        self.assertEqual(daemon._lease_token, real_tok)
+        self.assertEqual(daemon._lease_holder, {"pid": 0, "reason": "esptool-tcp", "since": "now"})
+        self.assertEqual(daemon._state, "leased")
+
+        # Real TCP lease with pid == 0 must also reject overlapping TCP lease_port
+        s1_client, s1_server = socket.socketpair()
+        s1_client.settimeout(2.0)
+        try:
+            daemon._handle_lease_port(s1_server, {"cmd": "lease_port", "reason": "other", "pid": 99, "timeout": 5})
+            rej = json.loads(self._read_socket_until(s1_client, "\n").splitlines()[0])
+            self.assertFalse(rej["ok"])
+            self.assertIn("already leased", rej["error"].lower())
+        finally:
+            s1_client.close()
+            s1_server.close()
+
+        # 2. Non-dict _lease_holder (even with _lease_token is None) fails closed and is not wiped
+        with daemon._lock:
+            daemon._lease_holder = "corrupt-non-dict-holder"
+            daemon._lease_token = None
+            daemon._state = "leased"
+        s2_client, s2_server = socket.socketpair()
+        s2_client.settimeout(2.0)
+        try:
+            daemon._handle_lease_port(s2_server, {"cmd": "lease_port", "reason": "other", "pid": 99, "timeout": 5})
+            rej2 = json.loads(self._read_socket_until(s2_client, "\n").splitlines()[0])
+            self.assertFalse(rej2["ok"])
+            self.assertIn("already leased", rej2["error"].lower())
+            self.assertEqual(rej2["holder"], "corrupt-non-dict-holder")
+        finally:
+            s2_client.close()
+            s2_server.close()
+
+        with mock.patch.object(daemon_mod, "open_serial_passive", side_effect=OSError("port busy")):
+            daemon._connect_serial_if_needed(False, 0.15, True)
+        self.assertEqual(daemon._lease_holder, "corrupt-non-dict-holder")
+        self.assertEqual(daemon._state, "leased")
+
+        # 3. Synthetic probe (_lease_token is None, dict pid == 0) IS cleared on reconnect and replaceable by TCP lease
+        with daemon._lock:
+            daemon._lease_holder = {"pid": 0, "reason": "esptool", "since": "now"}
+            daemon._lease_token = None
+            daemon._state = "leased"
+        with mock.patch.object(daemon_mod, "open_serial_passive", side_effect=OSError("still opening")):
+            daemon._connect_serial_if_needed(False, 0.15, True)
+        self.assertIsNone(daemon._lease_holder)
+        self.assertEqual(daemon._state, "reconnecting")
+
+        # Synthetic probe replaced cleanly by UploadPortLease over TCP
+        with daemon._lock:
+            daemon._lease_holder = {"pid": 0, "reason": "esptool", "since": "now"}
+            daemon._lease_token = None
+            daemon._state = "leased"
+        s3_client, s3_server = socket.socketpair()
+        s3_client.settimeout(2.0)
+        t3 = threading.Thread(
+            target=daemon._handle_lease_port,
+            args=(s3_server, {"cmd": "lease_port", "reason": "tcp-flash", "pid": 0, "timeout": 5}),
+            daemon=True,
+        )
+        t3.start()
+        try:
+            ack3 = json.loads(self._read_socket_until(s3_client, "\n").splitlines()[0])
+            self.assertTrue(ack3["ok"])
+            self.assertEqual(ack3["state"], "leased")
+            self.assertIsNotNone(daemon._lease_token)
+            s3_client.sendall(b'{"cmd":"release_port","reset":false}\n')
+            rel3 = json.loads(self._read_socket_until(s3_client, "\n").splitlines()[0])
+            self.assertTrue(rel3["ok"])
+            t3.join(timeout=2.0)
+        finally:
+            s3_client.close()
+            s3_server.close()
+            t3.join(timeout=2.0)
+
+    def test_paused_state_toctou_and_upload_busy_early_return(self) -> None:
+        log_path = os.path.join(self.tmp_root, "pause_toctou_busy.log")
+        daemon = daemon_mod.SerialBrokerDaemon("rfc2217://127.0.0.1:44452?ign_set_control", 74880, log_path)
+
+        # 1. _handle_paused_state TOCTOU: if _paused_until was extended after snapshot, do not expire/clear
+        newer_tok = uuid.uuid4().hex
+        with daemon._lock:
+            daemon._paused_until = time.monotonic() + 30.0
+            daemon._pause_reason = "newer-pause"
+            daemon._pause_token = newer_tok
+            daemon._state = "paused"
+        with (
+            mock.patch.object(daemon, "_broadcast_structured_state") as m_bcast,
+            mock.patch.object(daemon, "_emit_meta") as m_meta,
+        ):
+            still_paused = daemon._handle_paused_state(time.monotonic(), time.monotonic() - 1.0)
+        self.assertTrue(still_paused)
+        self.assertEqual(daemon._state, "paused")
+        self.assertEqual(daemon._pause_token, newer_tok)
+        self.assertEqual(daemon._pause_reason, "newer-pause")
+        m_bcast.assert_not_called()
+        m_meta.assert_not_called()
+
+        # Legitimate expiry clears pause state and returns False
+        with daemon._lock:
+            daemon._paused_until = time.monotonic() - 1.0
+        with (
+            mock.patch.object(daemon, "_broadcast_structured_state") as m_bcast2,
+            mock.patch.object(daemon, "_emit_meta") as m_meta2,
+        ):
+            still_paused2 = daemon._handle_paused_state(time.monotonic(), time.monotonic() - 1.0)
+        self.assertFalse(still_paused2)
+        self.assertEqual(daemon._state, "resuming")
+        self.assertEqual(daemon._paused_until, 0.0)
+        m_bcast2.assert_called_once()
+        m_meta2.assert_called_once()
+
+        # 2. _connect_serial_if_needed upload_busy early return when _paused_until > 0 or _stop_evt.is_set()
+        lock = ipc.FileLock(paths.upload_lock_file_for_key(daemon.target_key), timeout=2.0)
+        lock.acquire()
+        try:
+            with daemon._lock:
+                daemon._paused_until = time.monotonic() + 30.0
+                daemon._state = "paused"
+                daemon._lease_holder = None
+            with (
+                mock.patch.object(daemon, "_broadcast_structured_state") as m_bcast_busy,
+                mock.patch.object(daemon, "_emit_meta") as m_meta_busy,
+            ):
+                res1 = daemon._connect_serial_if_needed(False, 0.15, False)
+            self.assertEqual(res1, (None, False, 0.15, False))
+            self.assertEqual(daemon._state, "paused")
+            self.assertIsNone(daemon._lease_holder)
+            m_bcast_busy.assert_not_called()
+            m_meta_busy.assert_not_called()
+
+            with daemon._lock:
+                daemon._paused_until = 0.0
+                daemon._state = "streaming"
+                daemon._lease_holder = None
+            daemon._stop_evt.set()
+            with (
+                mock.patch.object(daemon, "_broadcast_structured_state") as m_bcast_stop,
+                mock.patch.object(daemon, "_emit_meta") as m_meta_stop,
+            ):
+                res2 = daemon._connect_serial_if_needed(True, 0.5, False)
+            self.assertEqual(res2, (None, True, 0.5, False))
+            self.assertEqual(daemon._state, "streaming")
+            self.assertIsNone(daemon._lease_holder)
+            m_bcast_stop.assert_not_called()
+            m_meta_stop.assert_not_called()
+        finally:
+            lock.release()
+
+    def test_cli_main_catches_runtime_and_oserror_while_cmd_reboot_preserves_timeout(self) -> None:
+        port_url = "rfc2217://127.0.0.1:59997?ign_set_control"
+        key = paths.canonical_target_key(port_url)
+        lock = ipc.FileLock(paths.upload_lock_file_for_key(key), timeout=2.0)
+        lock.acquire()
+        try:
+            with (
+                mock.patch.object(cli, "resolve_running_monitor", side_effect=RuntimeError("no broker")),
+                mock.patch.object(cli, "DEFAULT_PAUSE_TIMEOUT", 0.1),
+            ):
+                with self.assertRaises(TimeoutError):
+                    cli.cmd_reboot(argparse.Namespace(port=port_url, capture=0.0))
+
+                err_timeout = io.StringIO()
+                with redirect_stderr(err_timeout):
+                    rc_timeout = cli.main(["reboot", "--port", port_url, "--capture", "0"])
+                self.assertEqual(rc_timeout, 1)
+                self.assertTrue(err_timeout.getvalue().strip())
+        finally:
+            lock.release()
+
+        with mock.patch.object(cli, "resolve_running_monitor", side_effect=RuntimeError("broker missing")):
+            err_rt = io.StringIO()
+            with redirect_stderr(err_rt):
+                rc_rt = cli.main(["mark", "lbl", "--port", port_url])
+            self.assertEqual(rc_rt, 1)
+            self.assertIn("broker missing", err_rt.getvalue())
+
+        with (
+            mock.patch.object(cli, "resolve_running_monitor", side_effect=RuntimeError("no broker")),
+            mock.patch.object(daemon_mod, "open_serial_passive", side_effect=OSError("port disconnected")),
+        ):
+            err_os = io.StringIO()
+            with redirect_stderr(err_os):
+                rc_os = cli.main(["reboot", "--port", port_url])
+            self.assertEqual(rc_os, 1)
+            self.assertIn("port disconnected", err_os.getvalue())
+
     # ------------------------------------------------------------------
     # 5. RAMDisk Discovery Matrix, Lock Lifecycle, TOCTOU Rollback, Failover
     # ------------------------------------------------------------------
@@ -1379,6 +1579,104 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
                 ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "stop"}, timeout=2.0)
             t.join(timeout=3.0)
             srv.close()
+
+    def test_cmd_mark_ping_reboot_log_lock_failover_consistency(self) -> None:
+        self._write_crb_config(
+            {"schemaVersion": 1, "state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}}
+        )
+        ram_drive = os.path.join(self.tmp_root, "ram_cmd_failover")
+        ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
+        ram_log = os.path.join(ram_plugin_root, "logs", "cmd_failover.log")
+        os.makedirs(os.path.join(ram_plugin_root, "logs"), exist_ok=True)
+        port_url = "rfc2217://127.0.0.1:44453?ign_set_control"
+
+        # 1. _cmd_mark triggers _failover_to_disk_locked under _log_lock and returns updated disk log_file
+        daemon_mark = daemon_mod.SerialBrokerDaemon(
+            port_url,
+            74880,
+            ram_log,
+            idle_timeout=30.0,
+            log_storage="ramdisk",
+            ram_plugin_root=ram_plugin_root,
+            drive_root_fn=lambda _: ram_drive,
+        )
+        daemon_mark._log_fh = self._make_failing_log_fh()
+        try:
+            with (
+                mock.patch.object(daemon_mark, "_broadcast_structured_state") as m_bcast,
+                mock.patch.object(daemon_mod, "notify_cached_ram_build") as m_notify,
+            ):
+                mark_resp = daemon_mark._cmd_mark({"label": "failover-mark"})
+            self.assertTrue(mark_resp["ok"])
+            self.assertEqual(daemon_mark.log_storage, "disk")
+            self.assertEqual(mark_resp["log_file"], daemon_mark.log_file)
+            self.assertNotEqual(os.path.normcase(mark_resp["log_file"]), os.path.normcase(ram_log))
+            self.assertGreater(mark_resp["offset"], 0)
+            self.assertEqual(daemon_mark._marks["failover-mark"], mark_resp["offset"])
+            m_bcast.assert_called_once()
+            m_notify.assert_called_once()
+
+            # 2. _cmd_ping acquires _log_lock before _lock and reports consistent failover state
+            lock_order: list[str] = []
+            orig_log_lock = daemon_mark._log_lock
+            orig_lock = daemon_mark._lock
+
+            class _OrderSpy:
+                def __init__(self, real_lock, name):
+                    self._real = real_lock
+                    self._name = name
+
+                def __enter__(self):
+                    lock_order.append(self._name)
+                    return self._real.__enter__()
+
+                def __exit__(self, *args):
+                    return self._real.__exit__(*args)
+
+            daemon_mark._log_lock = _OrderSpy(orig_log_lock, "_log_lock")
+            daemon_mark._lock = _OrderSpy(orig_lock, "_lock")
+            try:
+                ping_resp = daemon_mark._cmd_ping({})
+            finally:
+                daemon_mark._log_lock = orig_log_lock
+                daemon_mark._lock = orig_lock
+            self.assertEqual(lock_order, ["_log_lock", "_lock"])
+            self.assertEqual(ping_resp["log_storage"], "disk")
+            self.assertEqual(ping_resp["log_file"], daemon_mark.log_file)
+        finally:
+            if daemon_mark._log_fh is not None:
+                daemon_mark._log_fh.close()
+
+        # 3. _cmd_reboot handles RAMDisk failure during flush/tell under _log_lock and captures from new disk log
+        daemon_rb = daemon_mod.SerialBrokerDaemon(
+            port_url,
+            74880,
+            ram_log,
+            idle_timeout=30.0,
+            log_storage="ramdisk",
+            ram_plugin_root=ram_plugin_root,
+            drive_root_fn=lambda _: ram_drive,
+        )
+        daemon_rb._log_fh = self._make_failing_log_fh()
+        try:
+            def _write_disk_during_capture(_sec):
+                with daemon_rb._log_lock:
+                    daemon_rb._log_fh.write("DISK_REBOOT_LINE\n")
+                    daemon_rb._log_fh.flush()
+
+            with (
+                mock.patch.object(daemon_rb._reboot_done_evt, "wait", return_value=True),
+                mock.patch.object(daemon_mod.time, "sleep", side_effect=_write_disk_during_capture),
+                mock.patch.object(daemon_mod, "notify_cached_ram_build") as m_rb_notify,
+            ):
+                rb_resp = daemon_rb._cmd_reboot({"capture": 0.1})
+            self.assertTrue(rb_resp["ok"])
+            self.assertEqual(daemon_rb.log_storage, "disk")
+            self.assertIn("DISK_REBOOT_LINE", rb_resp["captured"])
+            m_rb_notify.assert_called_once()
+        finally:
+            if daemon_rb._log_fh is not None:
+                daemon_rb._log_fh.close()
 
     def test_sweep_dead_ram_locks_preserves_unparsed_and_uses_filename_fallback(self) -> None:
         locks_dir = os.path.join(self.tmp_root, "locks_sweep")

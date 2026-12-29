@@ -51,9 +51,9 @@ Both the Node sidecar (`sidecars/monitor/paths.mjs`) and the Python CLI (`tools/
 - **Paths & Validation** (`paths.mjs`, `targets.mjs`): Shared sidecar data-dir resolution, async Python/pyserial discovery, endpoint normalization, and `HttpError` input validation.
 - **Broker Discovery & State** (`brokerIpc.mjs`, `stateStore.mjs`): Active broker indexing, Win32 process timestamp verification, bundled process-probe execution, atomic state persistence, and per-instance stores.
 - **Stream Sessions** (`session.mjs`, `streamManager.mjs`): Manages persistent loopback broker subscriptions, out-of-band structured state transitions, pinned-tab unread tracking, and action dispatch with timing/buffer constants defined directly in `streamManager.mjs`.
-- **HTTP API Surface** (`uiApi.mjs`): Serves static web assets via GET and exposes strict **POST**-only JSON endpoints (`/api/targets`, `/api/stream`, target CRUD, sort, connect, pin, detach, and action) with standardized error payloads (`{ ok: false, error, code }`). Target updates ride along inside `/api/stream` responses.
+- **HTTP API Surface** (`uiApi.mjs`): Registers static UI routes through shared `registerClassicUiRoutes` (bundling the modular frontend with `createClassicUiBundleServer`, dynamic style mtime cache-busting, and cached sidecar version injection) and exposes strict **POST**-only JSON endpoints (`/api/targets`, `/api/stream`, target CRUD, sort, connect, pin, detach, and action) with standardized error payloads (`{ ok: false, error, code }`). Target updates ride along inside `/api/stream` responses.
 - **Modular Browser UI** (`app.js` + `ui/`):
-  - Native ES modules loaded from `index.html` with zero inline handlers.
+  - Source modules under `ui/` and `shared/ui/` are bundled into a single classic script served at `/app.js` for `plugin://` compatibility, with zero inline handlers.
   - Transport and theme helpers (`ui/api.js`) wrap shared client/theme modules (`sidecarClient.js`, `themeSync.js`) alongside floating toast notifications.
   - Deterministic client-side sorter (`ui/sort.js`) handles IPv4 octet ordering, natural host collation, and nicknames.
   - Two-click destructive control registry (`ui/armControls.js`) delegates arm/confirm timers to `TwoClickArmController` in `shared/ui/twoClickArm.js`.

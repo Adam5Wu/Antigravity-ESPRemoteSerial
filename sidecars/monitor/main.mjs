@@ -53,7 +53,10 @@ export async function startSidecar(options = {}) {
     },
   });
 
-  const { app, stop } = await lifecycle.start({ autoRun: options.autoRun !== false });
+  const { app, stop } = await lifecycle.start({
+    autoRun: options.autoRun !== false,
+    registerSignalHandlers: options.registerSignalHandlers,
+  });
   const webPort = server?.address?.()?.port ?? app?.port ?? null;
 
   return {

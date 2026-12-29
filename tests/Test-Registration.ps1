@@ -136,6 +136,7 @@ try {
             'sidecars\monitor\sidecar.json',
             'shared\js\sidecarBootstrap.mjs',
             'shared\js\dataDir.mjs',
+            'shared\js\fsAtomic.mjs',
             'shared\js\classicUiBundle.mjs',
             'shared\ui\sidecarClient.js',
             'shared\ui\themeSync.js',
@@ -325,9 +326,11 @@ try {
 
         Copy-Item -LiteralPath $registerScript -Destination (Join-Path $mockSrc 'Register-Plugin.ps1') -Force
         Copy-Item -LiteralPath (Join-Path $repoRoot 'shared\ps\SafeDelete.ps1') -Destination (Join-Path $mockSrc 'shared\ps\SafeDelete.ps1') -Force
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'shared\ps\FileAtomic.ps1') -Destination (Join-Path $mockSrc 'shared\ps\FileAtomic.ps1') -Force
         Copy-Item -LiteralPath (Join-Path $repoRoot 'shared\ps\Mirror-PluginFiles.ps1') -Destination (Join-Path $mockSrc 'shared\ps\Mirror-PluginFiles.ps1') -Force
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\js\sidecarBootstrap.mjs'), '// boot', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\js\dataDir.mjs'), '// data', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\js\fsAtomic.mjs'), '// atomic', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\js\classicUiBundle.mjs'), '// bundle', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\ui\sidecarClient.js'), '// client', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\ui\themeSync.js'), '// theme', $utf8NoBom)
@@ -371,6 +374,7 @@ try {
             'sidecars\monitor\paths.mjs',
             'sidecars\monitor\ui\api.js',
             'shared\js\sidecarBootstrap.mjs',
+            'shared\js\fsAtomic.mjs',
             'shared\js\classicUiBundle.mjs',
             'shared\ui\sidecarClient.js',
             'shared\ui\themeSync.js',
@@ -437,6 +441,7 @@ try {
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $standaloneDest 'shared\test'))) 'Standalone bundle must not contain shared\test'
         Assert-True (-not [System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ps\TestRamScratch.ps1'))) 'Standalone bundle must not contain shared\ps\TestRamScratch.ps1'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\js\sidecarBootstrap.mjs'))) 'Standalone bundle missing shared/js/sidecarBootstrap.mjs'
+        Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\js\fsAtomic.mjs'))) 'Standalone bundle missing shared/js/fsAtomic.mjs'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\js\classicUiBundle.mjs'))) 'Standalone bundle missing shared/js/classicUiBundle.mjs'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ui\sidecarClient.js'))) 'Standalone bundle missing shared/ui/sidecarClient.js'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ui\themeSync.js'))) 'Standalone bundle missing shared/ui/themeSync.js'

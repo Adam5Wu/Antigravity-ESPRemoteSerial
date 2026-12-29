@@ -74,10 +74,6 @@ export class BrokerStreamManager {
     this.clientLastSeen.set(clientId, now);
   }
 
-  _markClientSeen(clientId, now = Date.now()) {
-    this.markClientSeen(clientId, now);
-  }
-
   _getReadCursor(clientId, targetKey) {
     if (!clientId) return null;
     const map = this.clientReadState.get(clientId);
@@ -378,10 +374,6 @@ export class BrokerStreamManager {
         });
       }
     }
-  }
-
-  async _snapshotActiveViewCursors(cid, exceptKey = null) {
-    return this.snapshotActiveViewCursors(cid, exceptKey);
   }
 
   async _attachClientSession({ key, portUrl, baud, cid, pinned, activeView, spawnIfMissing }) {

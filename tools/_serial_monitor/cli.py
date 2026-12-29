@@ -190,6 +190,8 @@ def cmd_tail(args: argparse.Namespace) -> int:
                 sys.stderr.write(f"Mark label '{args.since_mark}' not found (available: {list(marks.keys())}).\n")
                 return 1
             offset = int(marks[args.since_mark])
+        if offset < 0 or os.path.getsize(log_file) < offset:
+            offset = 0
         with open(log_file, encoding="utf-8", errors="replace") as fh:
             fh.seek(offset)
             sys.stdout.write(fh.read())
@@ -381,4 +383,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (RuntimeError, OSError) as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1

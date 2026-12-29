@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getAntigravityAppDataDir, resolveOwnSidecarDataDir } from '../../shared/js/dataDir.mjs';
+import { resolveOwnSidecarDataDir } from '../../shared/js/dataDir.mjs';
 
 const SIDECAR_DATA_PLUGIN_RE = /(?:^|[\\/])sidecar_data[\\/]([^\\/]+)(?:[\\/]|$)/i;
 
@@ -92,10 +92,6 @@ export function discoverPythonExecutable() {
     })();
   }
   return inFlightProbe;
-}
-
-export function resolveAppDataDir() {
-  return getAntigravityAppDataDir();
 }
 
 export function resolveDataDir() {

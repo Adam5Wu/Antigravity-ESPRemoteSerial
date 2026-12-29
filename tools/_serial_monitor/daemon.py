@@ -121,8 +121,6 @@ class Subscriber:
 
 
 class SerialBrokerDaemon:
-    _sweep_dead_ram_locks = staticmethod(sweep_dead_ram_locks)
-
     def __init__(
         self,
         port_url: str,
@@ -160,6 +158,7 @@ class SerialBrokerDaemon:
         self._state = "starting"
         self._paused_until: float = 0.0
         self._pause_reason: str = ""
+        self._pause_token: str | None = None
         self._lease_holder: dict | None = None
         self._lease_token: str | None = None
 
@@ -367,7 +366,7 @@ class SerialBrokerDaemon:
             self._broadcast_structured_state()
             notify_cached_ram_build(async_fire=True)
 
-    def _write_log_and_fanout(self, formatted_line: str, is_device_line: bool = False) -> int:
+    def _write_log_and_fanout_with_file(self, formatted_line: str, is_device_line: bool = False) -> tuple[int, str]:
         failover_line: str | None = None
         did_failover = False
         offset = 0
@@ -390,9 +389,13 @@ class SerialBrokerDaemon:
                                 pass
             if is_device_line:
                 self._lines_logged += 1
+            log_file = self.log_file
         self._emit_failover_notifications(failover_line, did_failover)
         self._broadcast(formatted_line)
-        return offset
+        return offset, log_file
+
+    def _write_log_and_fanout(self, formatted_line: str, is_device_line: bool = False) -> int:
+        return self._write_log_and_fanout_with_file(formatted_line, is_device_line=is_device_line)[0]
 
     def _emit_meta(self, message: str) -> int:
         return self._write_log_and_fanout(f"[{now_ts()}] === [MONITOR] {message} ===\n", is_device_line=False)
@@ -585,7 +588,12 @@ class SerialBrokerDaemon:
 
         lease_token = uuid.uuid4().hex
         with self._lock:
-            if self._lease_holder is not None:
+            is_synthetic_probe = (
+                self._lease_token is None
+                and isinstance(self._lease_holder, dict)
+                and self._lease_holder.get("pid") == 0
+            )
+            if self._lease_token is not None or (self._lease_holder is not None and not is_synthetic_probe):
                 holder = dict(self._lease_holder) if isinstance(self._lease_holder, dict) else self._lease_holder
                 conn.sendall(
                     (json.dumps({"ok": False, "error": "Port already leased", "holder": holder}) + "\n").encode("utf-8")
@@ -595,11 +603,13 @@ class SerialBrokerDaemon:
             prev_lease_token = self._lease_token
             prev_paused_until = self._paused_until
             prev_pause_reason = self._pause_reason
+            prev_pause_token = self._pause_token
             prev_state = self._state
             self._lease_holder = {"pid": holder_pid, "reason": reason, "since": now_ts()}
             self._lease_token = lease_token
             self._paused_until = time.monotonic() + timeout
             self._pause_reason = f"{reason} (pid={holder_pid})"
+            self._pause_token = None
             self._close_serial_locked()
             self._state = "leased"
         self._wake_evt.set()
@@ -611,6 +621,7 @@ class SerialBrokerDaemon:
                     self._lease_token = prev_lease_token
                     self._paused_until = prev_paused_until
                     self._pause_reason = prev_pause_reason
+                    self._pause_token = prev_pause_token
                     self._state = prev_state
             self._wake_evt.set()
             self._broadcast_structured_state()
@@ -661,6 +672,9 @@ class SerialBrokerDaemon:
                 self._wake_evt.set()
 
     def _cmd_ping(self, _req: dict) -> dict:
+        with self._log_lock:
+            log_file = self.log_file
+            log_storage = self.log_storage
         with self._lock:
             idle_elapsed = time.monotonic() - self._last_activity_mono
             idle_rem = (
@@ -683,31 +697,35 @@ class SerialBrokerDaemon:
                 "last_mark_label": self._last_mark_label,
                 "last_mark_offset": self._last_mark_offset,
                 "idle_seconds_remaining": idle_rem,
-                "log_file": self.log_file,
-                "log_storage": self.log_storage,
+                "log_file": log_file,
+                "log_storage": log_storage,
             }
 
     def _cmd_pause(self, req: dict) -> dict:
         timeout = float(req.get("timeout", DEFAULT_PAUSE_TIMEOUT))
         reason = str(req.get("reason", "cli"))
+        pause_token = uuid.uuid4().hex
         with self._lock:
             if self._lease_holder is not None:
                 holder = dict(self._lease_holder) if isinstance(self._lease_holder, dict) else self._lease_holder
                 return {"ok": False, "error": f"Port is currently leased ({self._state})", "holder": holder}
             prev_paused_until = self._paused_until
             prev_pause_reason = self._pause_reason
+            prev_pause_token = self._pause_token
             prev_state = self._state
             self._paused_until = time.monotonic() + timeout
             self._pause_reason = reason
+            self._pause_token = pause_token
             self._close_serial_locked()
             self._state = "paused"
         self._wake_evt.set()
         self._broadcast_structured_state()
         if not self._not_connecting_evt.wait(timeout=4.0):
             with self._lock:
-                if self._lease_holder is None:
+                if self._lease_holder is None and self._pause_token == pause_token:
                     self._paused_until = prev_paused_until
                     self._pause_reason = prev_pause_reason
+                    self._pause_token = prev_pause_token
                     self._state = prev_state
             self._wake_evt.set()
             self._broadcast_structured_state()
@@ -726,6 +744,7 @@ class SerialBrokerDaemon:
                 was_paused = self._paused_until > 0
                 self._paused_until = 0.0
                 self._pause_reason = ""
+                self._pause_token = None
                 if self._state in ("paused", "leased"):
                     self._state = "resuming"
                 if do_reset:
@@ -742,12 +761,15 @@ class SerialBrokerDaemon:
 
     def _cmd_mark(self, req: dict) -> dict:
         label = str(req.get("label", "checkpoint")).strip() or "checkpoint"
-        offset = self._write_log_and_fanout(f"[{now_ts()}] === [MARK] {label} ===\n", is_device_line=False)
+        offset, log_file = self._write_log_and_fanout_with_file(
+            f"[{now_ts()}] === [MARK] {label} ===\n",
+            is_device_line=False,
+        )
         with self._lock:
             self._marks[label] = offset
             self._last_mark_label = label
             self._last_mark_offset = offset
-        return {"ok": True, "label": label, "offset": offset, "log_file": self.log_file}
+        return {"ok": True, "label": label, "offset": offset, "log_file": log_file}
 
     def _cmd_reboot(self, req: dict) -> dict:
         capture_sec = float(req.get("capture", 0.0))
@@ -790,7 +812,8 @@ class SerialBrokerDaemon:
         captured = ""
         if capture_sec > 0:
             time.sleep(capture_sec)
-            cur_log = self.log_file
+            with self._log_lock:
+                cur_log = self.log_file
             if cur_log != pre_log_file:
                 start_offset = 0
             try:
@@ -853,16 +876,25 @@ class SerialBrokerDaemon:
         if paused_until <= 0:
             return False
         if now_m >= paused_until:
+            expired = False
+            newer_pause = False
             with self._lock:
-                self._paused_until = 0.0
-                self._pause_reason = ""
-                self._lease_holder = None
-                self._lease_token = None
-                if self._state in ("paused", "leased"):
-                    self._state = "resuming"
-            self._broadcast_structured_state()
-            self._emit_meta("Pause/lease safety timeout elapsed; auto-resuming")
-            return False
+                cur_now = time.monotonic()
+                if self._paused_until > 0 and cur_now >= self._paused_until:
+                    expired = True
+                    self._paused_until = 0.0
+                    self._pause_reason = ""
+                    self._pause_token = None
+                    self._lease_holder = None
+                    self._lease_token = None
+                    if self._state in ("paused", "leased"):
+                        self._state = "resuming"
+                elif self._paused_until > cur_now:
+                    newer_pause = True
+            if expired:
+                self._broadcast_structured_state()
+                self._emit_meta("Pause/lease safety timeout elapsed; auto-resuming")
+            return newer_pause
         self._wake_evt.wait(timeout=min(0.5, paused_until - now_m))
         self._wake_evt.clear()
         return True
@@ -888,6 +920,8 @@ class SerialBrokerDaemon:
 
         if upload_busy:
             with self._lock:
+                if self._paused_until > 0 or self._stop_evt.is_set():
+                    return None, ever_connected, backoff, waited_for_upload_notice
                 self._state = "leased"
                 if self._lease_holder is None:
                     self._lease_holder = {"pid": 0, "reason": "esptool", "since": now_ts()}
@@ -902,9 +936,14 @@ class SerialBrokerDaemon:
         if waited_for_upload_notice:
             waited_for_upload_notice = False
             with self._lock:
-                if self._lease_holder and self._lease_holder.get("pid") == 0:
+                is_synthetic_probe = (
+                    self._lease_token is None
+                    and isinstance(self._lease_holder, dict)
+                    and self._lease_holder.get("pid") == 0
+                )
+                if is_synthetic_probe:
                     self._lease_holder = None
-                if self._state == "leased" and self._paused_until == 0:
+                if self._state == "leased" and self._paused_until == 0 and self._lease_holder is None:
                     self._state = "resuming"
             self._broadcast_structured_state()
 
@@ -1038,11 +1077,12 @@ class SerialBrokerDaemon:
                     chunk = ser.read(1024)
                 except Exception as exc:
                     with self._lock:
-                        if self._ser is ser:
+                        was_current_ser = self._ser is ser
+                        if was_current_ser:
                             self._close_serial_locked()
                             if self._paused_until == 0:
                                 self._state = "reconnecting"
-                        should_emit_drop = self._paused_until == 0 and not self._stop_evt.is_set()
+                        should_emit_drop = was_current_ser and self._paused_until == 0 and not self._stop_evt.is_set()
                     self._broadcast_structured_state()
                     if should_emit_drop:
                         self._emit_meta(f"Serial link dropped ({exc}); reconnecting...")

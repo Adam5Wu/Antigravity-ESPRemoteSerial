@@ -4,8 +4,13 @@
 
 import { readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { buildClassicUiBundle, createClassicUiBundleServer } from '../../shared/js/classicUiBundle.mjs';
-import { injectSidecarVersion, jsonError, readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
+import { buildClassicUiBundle } from '../../shared/js/classicUiBundle.mjs';
+import {
+  injectSidecarVersion,
+  jsonError,
+  readSidecarVersion,
+  registerClassicUiRoutes,
+} from '../../shared/js/sidecarBootstrap.mjs';
 import { indexActiveBrokersByKey, listActiveBrokers } from './brokerIpc.mjs';
 import { serializeBrokerInfo } from './session.mjs';
 import {
@@ -17,10 +22,6 @@ import {
   normalizeTargetInput,
   parseValidBaud,
 } from './targets.mjs';
-
-const STATIC_ASSETS = {
-  '/styles.css': ['styles.css', 'text/css; charset=utf-8', false],
-};
 
 const BOOT_ASSET_VERSION = Date.now().toString(36);
 
@@ -41,20 +42,20 @@ function getAssetVersion(webRoot, filename) {
   }
 }
 
-export function renderIndexHtml(webRoot, appVersion = null) {
+export function renderIndexHtml(webRoot, appVersion = null, panelVersion = null) {
   const resolvedVersion =
     appVersion ??
     buildClassicUiBundle({
       entryPath: join(webRoot, 'app.js'),
       allowedRoots: [webRoot, resolve(webRoot, '..', '..', 'shared', 'ui')],
     }).hash;
-  const panelVersion = readSidecarVersion(webRoot);
+  const resolvedPanelVersion = panelVersion ?? readSidecarVersion(webRoot);
   const html = readFileSync(join(webRoot, 'index.html'), 'utf-8');
   return injectSidecarVersion(
     html
       .replace('href="/styles.css"', `href="/styles.css?v=${getAssetVersion(webRoot, 'styles.css')}"`)
       .replace('src="/app.js"', `src="/app.js?v=${resolvedVersion}"`),
-    panelVersion
+    resolvedPanelVersion
   );
 }
 
@@ -105,42 +106,12 @@ export async function buildMergedTargets({ stateStore, streamManager, clientId =
 }
 
 export function registerUiApi(app, { webRoot, stateStore, streamManager, Response: ResponseCtor = FallbackResponse }) {
-  const sharedRoot = resolve(webRoot, '..', '..', 'shared');
-  const bundleServer = createClassicUiBundleServer({
-    entryPath: join(webRoot, 'app.js'),
-    allowedRoots: [webRoot, join(sharedRoot, 'ui')],
-    watchMtimes: true,
+  registerClassicUiRoutes(app, {
+    webRoot,
+    sharedUiDir: resolve(webRoot, '..', '..', 'shared', 'ui'),
+    ResponseCtor,
+    bootAssetVersion: BOOT_ASSET_VERSION,
   });
-
-  app.page('/', () =>
-    new ResponseCtor(renderIndexHtml(webRoot, bundleServer.getVersion()), {
-      contentType: 'text/html; charset=utf-8',
-      headers: { 'Cache-Control': 'no-store' },
-    })
-  );
-
-  app.api(
-    '/app.js',
-    () =>
-      new ResponseCtor(bundleServer.getBundle().code, {
-        contentType: 'application/javascript; charset=utf-8',
-        headers: { 'Cache-Control': 'no-store' },
-      }),
-    'GET'
-  );
-
-  for (const [route, [relPath, contentType, isShared]] of Object.entries(STATIC_ASSETS)) {
-    const filePath = isShared ? join(sharedRoot, relPath) : join(webRoot, relPath);
-    app.api(
-      route,
-      () =>
-        new ResponseCtor(readFileSync(filePath, 'utf-8'), {
-          contentType,
-          headers: { 'Cache-Control': 'no-store' },
-        }),
-      'GET'
-    );
-  }
 
   app.api(
     '/api/targets',
