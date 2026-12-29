@@ -5,7 +5,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { buildClassicUiBundle, createClassicUiBundleServer } from '../../shared/js/classicUiBundle.mjs';
-import { jsonError } from '../../shared/js/sidecarBootstrap.mjs';
+import { injectSidecarVersion, jsonError, readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
 import { indexActiveBrokersByKey, listActiveBrokers } from './brokerIpc.mjs';
 import { serializeBrokerInfo } from './session.mjs';
 import {
@@ -48,10 +48,14 @@ export function renderIndexHtml(webRoot, appVersion = null) {
       entryPath: join(webRoot, 'app.js'),
       allowedRoots: [webRoot, resolve(webRoot, '..', '..', 'shared', 'ui')],
     }).hash;
+  const panelVersion = readSidecarVersion(webRoot);
   const html = readFileSync(join(webRoot, 'index.html'), 'utf-8');
-  return html
-    .replace('href="/styles.css"', `href="/styles.css?v=${getAssetVersion(webRoot, 'styles.css')}"`)
-    .replace('src="/app.js"', `src="/app.js?v=${resolvedVersion}"`);
+  return injectSidecarVersion(
+    html
+      .replace('href="/styles.css"', `href="/styles.css?v=${getAssetVersion(webRoot, 'styles.css')}"`)
+      .replace('src="/app.js"', `src="/app.js?v=${resolvedVersion}"`),
+    panelVersion
+  );
 }
 
 export async function buildMergedTargets({ stateStore, streamManager, clientId = null, activeBrokers = null }) {

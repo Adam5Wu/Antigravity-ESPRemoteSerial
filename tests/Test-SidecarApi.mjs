@@ -730,6 +730,8 @@ while True:
     assert.match(resRoot.headers.get('content-type') || '', /^text\/html\b/i);
 
     const html = await resRoot.text();
+    assert.match(html, /<span\b[^>]*\bid="panel-version"[^>]*>v3\.0\.0<\/span>/, 'GET / must render #panel-version with v3.0.0');
+    assert.equal(html.includes('<!--SIDECAR_VERSION-->'), false, 'GET / must replace SIDECAR_VERSION placeholder');
     const cssMatch = /href="(\/styles\.css\?v=([a-z0-9]+))"/i.exec(html);
     const jsMatch = /<script\b[^>]*\bsrc="(\/app\.js\?v=([a-z0-9]+))"[^>]*>/i.exec(html);
     assert.ok(cssMatch, 'index HTML must inject ?v= query string on /styles.css');

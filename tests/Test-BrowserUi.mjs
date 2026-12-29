@@ -324,7 +324,18 @@ test('BrowserUi: full Serial Monitor side-pane workflows in Headless Chromium', 
                 await page.goto(baseUrl);
                 await page.waitForSelector('#empty-state', { visible: true });
                 assert.equal(await page.getText('#header-badge'), 'Idle');
+                assert.equal(await page.isVisible('#panel-version'), true);
+                assert.equal(await page.getText('#panel-version'), 'v3.0.0');
                 await page.assertNoHorizontalOverflow();
+                await page.setViewport(280, 800);
+                try {
+                  assert.equal(await page.isVisible('#panel-version'), true);
+                  const versionRect = await page.getRect('#panel-version');
+                  assert.ok(versionRect && versionRect.right <= 280, 'expected #panel-version to fit within narrow 280px viewport');
+                  await page.assertNoHorizontalOverflow();
+                } finally {
+                  await page.setViewport(420, 800);
+                }
                 await page.assertThemeAndApiContract({ token, darkBg: '#1d1d1d', darkFg: '#eeeeee', lightBg: '#fafafa', lightFg: '#222222' });
 
                 if (!(await page.isVisible('#target-drawer'))) {
