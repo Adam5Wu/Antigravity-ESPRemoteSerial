@@ -1,0 +1,146 @@
+{
+  "selectedTargetKey": "rfc2217://192.168.1.50:3030",
+  "filterQuery": "/boot mode:|sta ip:/i",
+  "targets": [
+    {
+      "host": "192.168.1.50",
+      "port": 3030,
+      "baud": 74880,
+      "nickname": "Bench ESP01",
+      "active": true,
+      "broker": {
+        "pid": 18412,
+        "state": "streaming",
+        "baud": 74880,
+        "watcherCount": 2,
+        "bytesRx": 18842,
+        "logStorage": "ramdisk",
+        "logFile": "R:\\plugins\\serial-monitor\\logs\\bench_esp01.log"
+      }
+    },
+    {
+      "host": "192.168.1.51",
+      "port": 3030,
+      "baud": 74880,
+      "nickname": "Kitchen Plug",
+      "active": true,
+      "broker": {
+        "pid": 18436,
+        "state": "paused",
+        "baud": 74880,
+        "watcherCount": 1,
+        "bytesRx": 4320,
+        "logStorage": "ramdisk",
+        "logFile": "R:\\plugins\\serial-monitor\\logs\\kitchen_plug.log"
+      }
+    },
+    {
+      "host": "192.168.1.52",
+      "port": 3030,
+      "baud": 74880,
+      "nickname": "Garage Relay",
+      "active": true,
+      "broker": {
+        "pid": 18458,
+        "state": "unresponsive",
+        "baud": 74880,
+        "watcherCount": 0,
+        "bytesRx": 1024,
+        "logStorage": "ramdisk",
+        "logFile": "R:\\plugins\\serial-monitor\\logs\\garage_relay.log"
+      }
+    },
+    {
+      "host": "COM4",
+      "baud": 74880,
+      "nickname": "",
+      "active": false
+    }
+  ],
+  "lines": [
+    {
+      "seq": 1,
+      "ts": "00:31:04.112",
+      "kind": "meta",
+      "text": "Connected to rfc2217://192.168.1.50:3030?ign_set_control @ 74880 baud"
+    },
+    {
+      "seq": 2,
+      "ts": "00:31:18.405",
+      "kind": "mark",
+      "text": "before-upload"
+    },
+    {
+      "seq": 3,
+      "ts": "00:31:19.024",
+      "kind": "meta",
+      "text": "Paused for pio-upload (pid=18420)"
+    },
+    {
+      "seq": 4,
+      "ts": "00:31:22.618",
+      "kind": "meta",
+      "text": "Resuming after pio-upload (pid=18420, reset queued)"
+    },
+    {
+      "seq": 5,
+      "ts": "00:31:22.694",
+      "kind": "meta",
+      "text": "Reconnected to rfc2217://192.168.1.50:3030?ign_set_control @ 74880 baud"
+    },
+    {
+      "seq": 6,
+      "ts": "00:31:22.701",
+      "kind": "meta",
+      "text": "Triggering hardware reset via RTS pulse"
+    },
+    {
+      "seq": 7,
+      "ts": "00:31:22.814",
+      "kind": "device",
+      "text": "ets Jan  8 2013,rst cause:2, boot mode:(3,6)"
+    },
+    {
+      "seq": 8,
+      "ts": "00:31:22.822",
+      "kind": "device",
+      "text": "load 0x40100000, len 31024, room 16"
+    },
+    {
+      "seq": 9,
+      "ts": "00:31:22.849",
+      "kind": "device",
+      "text": "csum 0x8a"
+    },
+    {
+      "seq": 10,
+      "ts": "00:31:22.891",
+      "kind": "device",
+      "text": "I (42) boot: ESP8266 RTOS SDK v3.4 2nd stage bootloader"
+    },
+    {
+      "seq": 11,
+      "ts": "00:31:22.967",
+      "kind": "device",
+      "text": "I (118) system_api: Base MAC address 84:f3:eb:4a:91:c0"
+    },
+    {
+      "seq": 12,
+      "ts": "00:31:23.161",
+      "kind": "device",
+      "text": "W (312) nvs_cfg: Calibration profile missing; using defaults"
+    },
+    {
+      "seq": 13,
+      "ts": "00:31:24.269",
+      "kind": "device",
+      "text": "I (1420) wifi: sta ip: 192.168.1.142, mask: 255.255.255.0, gw: 192.168.1.1"
+    },
+    {
+      "seq": 14,
+      "ts": "00:31:24.353",
+      "kind": "device",
+      "text": "I (1504) httpd: Web UI ready on http://192.168.1.142:80 (heap=38912 B)"
+    }
+  ]
+}

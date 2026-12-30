@@ -687,7 +687,7 @@ while True:
       `GET / must render #panel-version with ${EXPECTED_PANEL_VERSION}`
     );
     assert.equal(html.includes('<!--SIDECAR_VERSION-->'), false, 'GET / must replace SIDECAR_VERSION placeholder');
-    const cssMatch = /href="(\/styles\.css\?v=([a-z0-9]+))"/i.exec(html);
+    const cssMatch = /href="(\/styles\.css\?v=([a-z0-9]+(?:-[a-z0-9]+)?))"/i.exec(html);
     const jsMatch = /<script\b[^>]*\bsrc="(\/app\.js\?v=([a-z0-9]+))"[^>]*>/i.exec(html);
     assert.ok(cssMatch, 'index HTML must inject ?v= query string on /styles.css');
     assert.ok(jsMatch, 'index HTML must inject ?v= query string on classic <script src="/app.js">');

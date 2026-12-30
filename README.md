@@ -52,7 +52,7 @@ Pass `-PluginRoot <path>` (alias `-PluginDir`) to target a custom plugin locatio
 
 ## Usage
 
-Open the **Serial Monitor** panel in Antigravity or spawn a live watcher daemon first with `IsDaemon = true`:
+Open the **Serial Monitor** panel in Antigravity (`sidecar://serial-monitor/monitor/`) or spawn a live watcher daemon first with `IsDaemon = true`:
 
 ```powershell
 $py   = "$HOME\.platformio\penv\Scripts\python.exe"
@@ -82,7 +82,7 @@ pio run --disable-auto-clean -t upload --upload-port "rfc2217://<host>:<port>?ig
 
 ## Configuration / Env Vars
 
-- **`ANTIGRAVITY_APP_DATA_DIR`**: Base Antigravity data directory (defaults to `~/.gemini/antigravity` when unset). Sidecar state, bookmarks, runtime locks, and disk logs resolve under `<ANTIGRAVITY_APP_DATA_DIR>/sidecar_data/serial-monitor/monitor/data`.
+- **`ANTIGRAVITY_APP_DATA_DIR` / `ANTIGRAVITY_EXECUTABLE_DATA_DIR`**: Base Antigravity data directory (defaults to `~/.gemini/antigravity` when unset). Sidecar state, bookmarks, runtime locks, and disk logs resolve under `<ANTIGRAVITY_APP_DATA_DIR>/sidecar_data/serial-monitor/monitor/data`. Non-foreign `ANTIGRAVITY_EXECUTABLE_DATA_DIR` values are honored by the sidecar and Python CLI (foreign plugin directories are ignored), while RAMDisk discovery ignores it and uses `CACHED_RAM_BUILD_DATA_DIR` or `ANTIGRAVITY_APP_DATA_DIR`.
 - **`CACHED_RAM_BUILD_DATA_DIR`**: Overrides the `Antigravity-CachedRAMBuild` data directory queried for RAMDisk log placement (defaults to `<ANTIGRAVITY_APP_DATA_DIR>/sidecar_data/cached-ram-build/manager/data`). Unrelated plugin data-dir variables never redirect this lookup, and absent or dormant RAMDisk setups fall back silently to disk logs.
 - **`SERIAL_MONITOR_PYTHON`**: Overrides automatic PlatformIO/uv/pipx Python interpreter discovery for the Node sidecar and test runner.
 - **`SERIAL_MONITOR_SCRIPT`**: Optional override for the sidecar when spawning `serial_monitor.py`; stripped from the installed sidecar manifest by `Register-Plugin.ps1` copy mode and left explicit when developers configure custom script locations. Diagnostic PID probes and upload leases ignore overrides and always resolve the bundled `tools/serial_monitor.py`.
@@ -93,7 +93,7 @@ pio run --disable-auto-clean -t upload --upload-port "rfc2217://<host>:<port>?ig
 
 ## Testing
 
-Run the full programmatic suite (encoding/BOM checks, PowerShell AST, JS/Python syntax, registration + standalone release zip verification, Python core & RAMDisk suites, Node sidecar API/stream/UI tests, and local linters):
+Run the full programmatic suite (encoding/BOM checks, PowerShell AST, JS/Python syntax, registration + standalone release zip verification, Python core/IPC/RAMDisk suites, Node sidecar API/stream/UI/browser tests, and screenshot dry-run verification):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-ProgrammaticChecks.ps1
@@ -101,7 +101,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-ProgrammaticChec
 
 Supported flags:
 
-- `-Only <suites>`: Comma-separated list of sub-suites (EncodingAndSyntax, Registration, PythonCore, PythonRamdisk, SidecarApi, StreamManager, UiApp, BrowserUi, Lint, or aliases Python, Sidecar).
+- `-Only <suites>`: Comma-separated list of sub-suites (EncodingAndSyntax, Registration, PythonCore, PythonIpcCli, PythonRamdisk, SidecarApi, StreamManager, UiApp, BrowserUi, ScreenshotCheck, or aliases Python, Sidecar).
 - `-Order <mode>` / `-OrderSeed <int>`: Controls intra-file test ordering (shuffle, reverse, or canonical; defaults to shuffle with an auto-generated replay seed).
 - `-NoRamTemp`: Disables automatic CRB RAMDisk scratch redirection and keeps system temporary directories.
 - `-MaxWorkers <int>` (or `AGY_TEST_MAX_WORKERS`): Overrides automatic CPU/SMT-aware parallel worker sizing.
@@ -109,7 +109,7 @@ Supported flags:
 - `-CiOnly`: Reserved for GitHub Actions CI (`windows-latest`) to restrict execution to host-independent suites; local development runs the full suite by default.
 - `-QuietPass` / `-JsonReport <path>`: Suppresses verbose logs on passing suites and writes structured timing telemetry.
 
-Performance targets enforce at most 60 s per sub-suite in parallel (45 s when timed in isolation during optimization) and a 180 s soft total limit (exempt when average parallel utilization exceeds 85%).
+Performance targets enforce at most 60 s per sub-suite in parallel (45 s when timed in isolation during optimization) and a 180 s soft total limit (exempt when average parallel utilization exceeds 85%). See [TESTING_STANDARDS.md](https://github.com/Adam5Wu/Antigravity-PluginCommon/blob/main/TESTING_STANDARDS.md) for shared runner, scratch isolation, and GitHub Actions lint conventions.
 
 ---
 
@@ -128,21 +128,13 @@ Stop any active serial monitor brokers first. If you registered with `-LinkSourc
 
 ```powershell
 $pluginRoot = "$HOME\.gemini\config\plugins\serial-monitor"
-$py = "$HOME\.platformio\penv\Scripts\python.exe"
-if (Test-Path -LiteralPath (Join-Path $pluginRoot 'tools\serial_monitor.py')) {
-    & $py (Join-Path $pluginRoot 'tools\serial_monitor.py') stop --all
+$mon = Join-Path $pluginRoot 'tools\serial_monitor.py'
+if (Test-Path -LiteralPath $mon) { & "$HOME\.platformio\penv\Scripts\python.exe" $mon stop --all }
+$tools = Join-Path $pluginRoot 'tools'
+if ((Test-Path -LiteralPath $tools) -and ((Get-Item -LiteralPath $tools -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    [IO.Directory]::Delete($tools, $false)
 }
-$toolsDir = Join-Path $pluginRoot 'tools'
-if (Test-Path -LiteralPath $toolsDir) {
-    $toolsItem = Get-Item -LiteralPath $toolsDir -Force
-    if (($toolsItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        [System.IO.Directory]::Delete($toolsDir, $false)
-    }
-}
-if (Test-Path -LiteralPath $pluginRoot) {
-    Get-ChildItem -LiteralPath $pluginRoot -Force | Remove-Item -Recurse -Force
-    [System.IO.Directory]::Delete($pluginRoot, $false)
-}
+if (Test-Path -LiteralPath $pluginRoot) { Remove-Item -LiteralPath $pluginRoot -Recurse -Force }
 ```
 
 ---

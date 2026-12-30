@@ -6,14 +6,14 @@ Unlike kernel-mode virtual COM port drivers such as com0com, **no Administrator 
 
 ---
 
-## 1. Prerequisites on the USB Host
+## Prerequisites on the USB Host
 
 1. Download **hub4com** from the [com0com / hub4com project](https://sourceforge.net/projects/com0com/files/hub4com/) (runs purely in user space with no signed kernel driver needed to bridge a physical COM port to TCP).
 2. Plug in your ESP8266 board / USB-UART adapter (CH340, CP2102N, FT232, etc.) and note its port name in **Device Manager** (for example COM4).
 
 ---
 
-## 2. Starting the RFC 2217 Bridge
+## Starting the RFC 2217 Bridge
 
 Use `com2tcp-rfc2217.bat` (shipped alongside hub4com) to expose the physical COM port on a TCP port (for example 3030):
 
@@ -33,7 +33,7 @@ start "ESP8266-2 (COM7)" com2tcp-rfc2217.bat \\.\COM7 3031
 
 ---
 
-## 3. Windows Firewall / Hyper-V vSwitch Access
+## Windows Firewall / Hyper-V vSwitch Access
 
 Allow inbound TCP connections for your chosen port(s) on the **USB host**:
 
@@ -56,13 +56,13 @@ python -c "import socket; s = socket.create_connection(('192.168.1.50', 3030), t
 
 ---
 
-## 4. Client-Side RFC 2217 Compatibility (`pio_hub4com_rfc2217.py`)
+## Client-Side RFC 2217 Compatibility (`pio_hub4com_rfc2217.py`)
 
 Stock pyserial and PlatformIO esptool hit four protocol and timing issues against the hub4com bridge: DTR/RTS handshake locking (`?ign_set_control`), Telnet binary mode negotiation, redundant port reconfiguration round-trips on timeout changes, and split NodeMCU reset packets. `tools/pio_hub4com_rfc2217.py` and `tools/serial_monitor.py` handle all four transparently on the Antigravity client side — see [ARCHITECTURE.md](ARCHITECTURE.md) for the full technical breakdown.
 
 ---
 
-## 5. ESP8266 Baud Rates (`74880` Monitor / `2000000` Upload)
+## ESP8266 Baud Rates (`74880` Monitor / `2000000` Upload)
 
 - **Boot & Console Monitoring (`74880` baud)**:
   - With a standard 26 MHz crystal, the ESP8266 ROM bootloader emits reset reason and boot mode diagnostics at **74880 baud** (also the default console rate in ESP8266 RTOS SDK). The bridge forwards arbitrary non-standard Win32 baud rates like 74880 cleanly.

@@ -11,7 +11,7 @@ Provides high-speed ESP8266 serial flashing over hub4com (`com2tcp-rfc2217`), a 
 
 ---
 
-## 1. Opening the Side Panel & Resolving Saved Targets
+## Opening the Side Panel & Resolving Saved Targets
 
 ### Open the Auxiliary Side Pane UI
 
@@ -23,7 +23,7 @@ Surface a clickable pill in chat to open or toggle the **Serial Monitor** panel:
 
 ### Resolve Saved Target Bookmarks & Nicknames
 
-Sidecar state resolves under `ANTIGRAVITY_APP_DATA_DIR` (falling back to `$HOME\.gemini\antigravity` when unset):
+Sidecar state resolves under `ANTIGRAVITY_APP_DATA_DIR` (falling back to `$HOME\.gemini\antigravity` when unset) or a non-foreign `ANTIGRAVITY_EXECUTABLE_DATA_DIR` (paths targeting other plugins are ignored):
 
 ```text
 <ANTIGRAVITY_APP_DATA_DIR>\sidecar_data\serial-monitor\monitor\data\state.json
@@ -33,7 +33,7 @@ Read that file first whenever the user refers to a board by nickname (for exampl
 
 ---
 
-## 2. Bundled Tooling & Core Rules (Windows + PlatformIO)
+## Bundled Tooling & Core Rules (Windows + PlatformIO)
 
 Relative to this skill (`<plugin-root>\skills\esp-remote-serial\SKILL.md`), the helpers live in `<plugin-root>\tools\`:
 
@@ -49,48 +49,25 @@ Resolve `<plugin-root>` from the active Antigravity plugins directory (`$HOME\.g
 
 ---
 
-## 3. Live Serial Monitoring (74880 Baud)
+## Live Serial Monitoring (74880 Baud)
 
-ESP8266 ROM boot logs and RTOS SDK output default to 74880 baud. Always go through the broker CLI:
+ESP8266 ROM boot logs and RTOS SDK output default to 74880 baud. Always go through the broker CLI (`tools\serial_monitor.py`):
 
 - Shared single-port owner fans output over loopback to multiple conversations and the UI sidecar, keeps IPC/locks in the resolved runtime dir, routes logs to RAMDisk when Antigravity-CachedRAMBuild (`CACHED_RAM_BUILD_DATA_DIR`) is active and idle with automatic failover to disk logs, and exits cleanly when Antigravity closes or after idle timeout.
 - Start `watch` first as a background daemon (`IsDaemon = true`, `WaitMsBeforeAsync = 500`, `toolSummary = "Serial monitor (<host>:<port>)"`), or use `ensure` for detached monitoring.
-
-```powershell
-$pluginRoot = "<plugin-root>"
-$py   = if ($env:SERIAL_MONITOR_PYTHON) { $env:SERIAL_MONITOR_PYTHON } else { "$HOME\.platformio\penv\Scripts\python.exe" }
-$mon  = Join-Path $pluginRoot "tools\serial_monitor.py"
-$port = "rfc2217://<host>:<port>?ign_set_control"
-
-# Start live watcher or detached broker, bracket output, reboot, and manage lifecycle
-& $py $mon watch --port $port --label "my-project"
-& $py $mon ensure --port $port
-& $py $mon mark "test-step" --port $port
-& $py $mon tail --since-mark "test-step" --port $port
-& $py $mon reboot --capture 4 --port $port
-& $py $mon status
-& $py $mon pause --port $port
-& $py $mon resume --port $port
-& $py $mon stop --port $port
-```
+- Use `mark` / `tail --since-mark`, `reboot --capture`, `status`, `pause`, `resume`, and `stop` as documented in [README](../../README.md#usage).
 
 ---
 
-## 4. High-Speed ESP8266 Flashing
+## High-Speed ESP8266 Flashing
 
-The upload wrapper fixes pyserial/esptool RFC2217 bugs and acquires an exclusive upload lease from any running broker (deferring reset to a synchronized 74880-baud RTS pulse on lease release so byte-0 ROM boot logs are never dropped). If the lease fails or bundled imports break, it exits immediately with code 2 without invoking esptool.
+The upload wrapper (`tools\pio_hub4com_rfc2217.py`) fixes pyserial/esptool RFC2217 bugs and acquires an exclusive upload lease from any running broker (deferring reset to a synchronized 74880-baud RTS pulse on lease release so byte-0 ROM boot logs are never dropped). If the lease fails or bundled imports break, it exits immediately with code 2 without invoking esptool.
 
-Set `upload_speed = 2000000` in `platformio.ini` (fall back to 921600 for older USB-UART bridges) and pass `--disable-auto-clean` when setting `PLATFORMIO_EXTRA_SCRIPTS` during upload:
-
-```powershell
-$env:PLATFORMIO_EXTRA_SCRIPTS = "post:$pluginRoot\tools\pio_hub4com_rfc2217.py"
-pio run --disable-auto-clean -t upload --upload-port "rfc2217://<host>:<port>?ign_set_control"
-& $py (Join-Path $pluginRoot "tools\pio_hub4com_rfc2217.py") --chip esp8266 --port "rfc2217://<host>:<port>?ign_set_control" --baud 921600 flash_id
-```
+Set `upload_speed = 2000000` in `platformio.ini` (fall back to 921600 for older USB-UART bridges) and pass `--disable-auto-clean` when setting `PLATFORMIO_EXTRA_SCRIPTS` during upload; see [README](../../README.md#usage) for exact commands (or invoke `pio_hub4com_rfc2217.py` directly for standalone esptool operations such as `flash_id`).
 
 ---
 
-## 5. Connectivity Troubleshooting
+## Connectivity Troubleshooting
 
 - If opening the port fails immediately or times out, verify TCP reachability to the host/port, check Windows Firewall / vSwitch rules on the `hub4com` host, and confirm no external serial terminal is holding the single-client socket.
 - If a broker shows as unresponsive, stop it via `serial_monitor.py stop --port "<port>"` (or the UI's two-click Stop control) before re-attaching.

@@ -16,9 +16,11 @@ Major v3.0.0 ecosystem alignment integrating shared plugin infrastructure, stric
   - Mounted Antigravity-PluginCommon as a git submodule at `shared/` alongside root ESLint configuration and reusable CI/release GitHub Actions workflows (with explicit `shared_include: 'py/*.py'` in `.github/workflows/release.yml`).
   - Added [docs/SECURITY.md](docs/SECURITY.md) documenting the loopback trust boundary, authentication guarantees, Win32 PID ownership checks, and consumer isolation.
   - Added headless Chromium browser UI tests (`tests/Test-BrowserUi.mjs`), shared encoding/syntax/hygiene wrapper (`tests/Test-EncodingAndSyntax.ps1`), and standalone unpacked release-zip installation tests in `tests/Test-Registration.ps1`.
+  - Added automated sidecar panel screenshot capture, deterministic mock fixtures, and zero-mutation browser dry-run verification in the programmatic test suite.
 - **Modular Browser UI**:
   - Split `sidecars/monitor/app.js` into focused UI modules (`ui/api.js`, `ui/sort.js`, `ui/armControls.js`, `ui/logView.js`, `ui/render.js`) bundled into a single classic script served at `/app.js` for `plugin://` compatibility, with a header sidecar version badge (`#panel-version`) and zero inline handlers.
   - Adopted `TwoClickArmController`, `sidecarClient.js`, and `themeSync.js` from `shared/ui/` for destructive broker actions, HTTP calls, and host theme synchronization.
+  - Adopted shared host theme token variables and combined stylesheet cache-busting across the sidecar web panel.
 
 ### Changed
 - **Sidecar Auth, Lifecycle & Data Directory Alignment**:

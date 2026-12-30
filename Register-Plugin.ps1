@@ -77,6 +77,7 @@ $sharedRuntimeFiles = @(
     'shared\js\classicUiBundle.mjs',
     'shared\ui\sidecarClient.js',
     'shared\ui\themeSync.js',
+    'shared\ui\themeTokens.css',
     'shared\ui\twoClickArm.js',
     'shared\py\antigravity_common\__init__.py',
     'shared\py\antigravity_common\data_dir.py'

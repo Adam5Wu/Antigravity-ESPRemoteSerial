@@ -138,12 +138,24 @@ $suites = @(
         UseSidecarLoader = $true
         Weight           = 95
         CiSafe           = $true
+    },
+    [pscustomobject]@{
+        Name             = 'ScreenshotCheck'
+        Group            = 'Sidecar'
+        Kind             = 'mjs'
+        Path             = (Join-Path $repoRoot 'scripts\screenshots\capture-screenshots.mjs')
+        RequiresBrowser  = $true
+        UseSidecarLoader = $true
+        OmitNodeTestFlag = $true
+        Arguments        = @('--check')
+        Weight           = 35
+        CiSafe           = $true
     }
 )
 
 $aliasMap = @{
     'Python'                   = @('PythonCore', 'PythonIpcCli', 'PythonRamdisk')
-    'Sidecar'                  = @('SidecarApi', 'StreamManager', 'UiApp', 'BrowserUi')
+    'Sidecar'                  = @('SidecarApi', 'StreamManager', 'UiApp', 'BrowserUi', 'ScreenshotCheck')
     'Test-RegisterPlugin'      = @('Registration')
     'test_sidecar_api.test'    = @('SidecarApi')
     'test_stream_manager.test' = @('StreamManager')

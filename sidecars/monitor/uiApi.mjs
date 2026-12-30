@@ -34,27 +34,38 @@ class FallbackResponse {
   }
 }
 
-function getAssetVersion(webRoot, filename) {
+function getAssetVersion(webRoot, filename, sharedUiDir = null) {
+  let primaryVer;
   try {
-    return Math.trunc(statSync(join(webRoot, filename)).mtimeMs).toString(36);
+    primaryVer = Math.trunc(statSync(join(webRoot, filename)).mtimeMs).toString(36);
   } catch {
     return BOOT_ASSET_VERSION;
   }
+  if (filename === 'styles.css' && sharedUiDir) {
+    try {
+      const tokensMtime = Math.trunc(statSync(join(sharedUiDir, 'themeTokens.css')).mtimeMs).toString(36);
+      return `${primaryVer}-${tokensMtime}`;
+    } catch {
+      return primaryVer;
+    }
+  }
+  return primaryVer;
 }
 
 export function renderIndexHtml(webRoot, appVersion = null, panelVersion = null) {
+  const sharedUiDir = resolve(webRoot, '..', '..', 'shared', 'ui');
   const resolvedVersion =
     appVersion ??
     buildClassicUiBundle({
       entryPath: join(webRoot, 'app.js'),
-      allowedRoots: [webRoot, resolve(webRoot, '..', '..', 'shared', 'ui')],
+      allowedRoots: [webRoot, sharedUiDir],
     }).hash;
   const resolvedPanelVersion = panelVersion ?? readSidecarVersion(webRoot);
   const html = readFileSync(join(webRoot, 'index.html'), 'utf-8');
   return injectSidecarVersion(
     html
-      .replace('href="/styles.css"', `href="/styles.css?v=${getAssetVersion(webRoot, 'styles.css')}"`)
-      .replace('src="/app.js"', `src="/app.js?v=${resolvedVersion}"`),
+      .replace('href="/styles.css"', () => `href="/styles.css?v=${getAssetVersion(webRoot, 'styles.css', sharedUiDir)}"`)
+      .replace('src="/app.js"', () => `src="/app.js?v=${resolvedVersion}"`),
     resolvedPanelVersion
   );
 }

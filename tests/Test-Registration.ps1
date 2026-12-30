@@ -118,12 +118,22 @@ try {
             'shared\js\classicUiBundle.mjs',
             'shared\ui\sidecarClient.js',
             'shared\ui\themeSync.js',
+            'shared\ui\themeTokens.css',
             'shared\ui\twoClickArm.js',
             'shared\py\antigravity_common\__init__.py',
             'shared\py\antigravity_common\data_dir.py'
         )) {
             Assert-True ([System.IO.File]::Exists((Join-Path $copyDir $req))) "Missing bundled file '$req'"
         }
+
+        Assert-True (-not [System.IO.Directory]::Exists((Join-Path $copyDir 'scripts'))) 'Copy mode must not ship scripts/'
+
+        # Verify relative Markdown links resolve inside the copy-mode bundle
+        $docsCheckScript = Join-Path $repoRoot 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1'
+        Assert-True ([System.IO.File]::Exists($docsCheckScript)) 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1 must exist'
+        $global:LASTEXITCODE = 0
+        & $docsCheckScript -RepoRoot $copyDir -CheckRelativeLinksOnly -Quiet
+        Assert-Equal $LASTEXITCODE 0 'Copy-mode bundle failed relative link check'
 
         # PNG screenshots must be excluded
         Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir 'assets\panel-dark.png'))) 'assets\panel-dark.png must be excluded'
@@ -312,6 +322,7 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\js\classicUiBundle.mjs'), '// bundle', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\ui\sidecarClient.js'), '// client', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\ui\themeSync.js'), '// theme', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\ui\themeTokens.css'), ':root{}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\ui\twoClickArm.js'), '// arm', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\py\antigravity_common\__init__.py'), '', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockSrc 'shared\py\antigravity_common\data_dir.py'), '# data_dir', $utf8NoBom)
@@ -356,6 +367,7 @@ try {
             'shared\js\classicUiBundle.mjs',
             'shared\ui\sidecarClient.js',
             'shared\ui\themeSync.js',
+            'shared\ui\themeTokens.css',
             'shared\ui\twoClickArm.js',
             'shared\py\antigravity_common\data_dir.py'
         )) {
@@ -421,8 +433,14 @@ try {
         Assert-True (-not [System.IO.File]::Exists((Join-Path $unpackedDir 'shared\ps\TestRamScratch.ps1'))) 'Release zip must not contain shared\ps\TestRamScratch.ps1'
         Assert-True (-not [System.IO.File]::Exists((Join-Path $unpackedDir 'TODO.md'))) 'Release zip must not contain TODO.md'
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir 'tests'))) 'Release zip must not contain tests/'
+        Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir 'scripts'))) 'Release zip must not contain scripts/'
         $unpackedPanelPngs = @(Get-ChildItem -LiteralPath (Join-Path $unpackedDir 'assets') -Filter 'panel-*.png' -File -ErrorAction SilentlyContinue)
         Assert-Equal $unpackedPanelPngs.Count 0 'Release zip must not contain assets/panel-*.png'
+
+        $docsCheckScript = Join-Path $repoRoot 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1'
+        $global:LASTEXITCODE = 0
+        & $docsCheckScript -RepoRoot $unpackedDir -CheckRelativeLinksOnly -Quiet
+        Assert-Equal $LASTEXITCODE 0 'Unpacked release zip failed relative link check'
 
         $standaloneDest = Join-Path $testRoot 'standalone_installed'
         & (Join-Path $unpackedDir 'Register-Plugin.ps1') -PluginRoot $standaloneDest | Out-Null
@@ -430,6 +448,7 @@ try {
         $pycStandalone = @(Get-ChildItem -LiteralPath $standaloneDest -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq '__pycache__' -or $_.Name -like '*.pyc' })
         Assert-Equal $pycStandalone.Count 0 'Standalone installed bundle must contain zero __pycache__ or *.pyc files'
 
+        Assert-True (-not [System.IO.Directory]::Exists((Join-Path $standaloneDest 'scripts'))) 'Standalone bundle must not contain scripts/'
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $standaloneDest 'shared\test'))) 'Standalone bundle must not contain shared\test'
         Assert-True (-not [System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ps\TestRamScratch.ps1'))) 'Standalone bundle must not contain shared\ps\TestRamScratch.ps1'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\js\sidecarBootstrap.mjs'))) 'Standalone bundle missing shared/js/sidecarBootstrap.mjs'
@@ -437,8 +456,13 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\js\classicUiBundle.mjs'))) 'Standalone bundle missing shared/js/classicUiBundle.mjs'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ui\sidecarClient.js'))) 'Standalone bundle missing shared/ui/sidecarClient.js'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ui\themeSync.js'))) 'Standalone bundle missing shared/ui/themeSync.js'
+        Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ui\themeTokens.css'))) 'Standalone bundle missing shared/ui/themeTokens.css'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ui\twoClickArm.js'))) 'Standalone bundle missing shared/ui/twoClickArm.js'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\py\antigravity_common\data_dir.py'))) 'Standalone bundle missing shared/py/antigravity_common/data_dir.py'
+
+        $global:LASTEXITCODE = 0
+        & $docsCheckScript -RepoRoot $standaloneDest -CheckRelativeLinksOnly -Quiet
+        Assert-Equal $LASTEXITCODE 0 'Standalone installed bundle failed relative link check'
 
         $pyExe = Resolve-PythonToolCommand -Optional
         if ($null -ne $pyExe) {

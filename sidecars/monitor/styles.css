@@ -1,28 +1,27 @@
 /*
  * Serial Monitor Auxiliary Side Pane Styles.
- * Syncs automatically with Antigravity light & dark themes via preload.js CSS variables.
+ * Syncs automatically with Antigravity light & dark themes via shared/ui/themeTokens.css.
  */
 :root {
-  color-scheme: light;
-  --sm-bg: var(--background, #f7f7f8);
-  --sm-surface: var(--card, #ffffff);
+  --sm-bg: var(--agy-bg);
+  --sm-surface: var(--agy-surface);
   --sm-term-bg: color-mix(in srgb, var(--sm-surface) 92%, #000000 3%);
-  --sm-fg: var(--foreground, #1d1f21);
-  --sm-fg-2: var(--secondary-foreground, #3d4348);
-  --sm-fg-muted: var(--muted-foreground, #616b74);
-  --sm-fg-faint: var(--placeholder, #949ea7);
-  --sm-border: var(--border, rgba(0, 0, 0, 0.11));
-  --sm-primary: var(--primary, #007acc);
-  --sm-primary-fg: var(--primary-foreground, #ffffff);
-  --sm-error: var(--error, #cb3d3d);
+  --sm-fg: var(--agy-fg);
+  --sm-fg-2: var(--agy-fg-2);
+  --sm-fg-muted: var(--agy-fg-muted);
+  --sm-fg-faint: var(--agy-fg-faint);
+  --sm-border: var(--agy-border);
+  --sm-primary: var(--agy-primary);
+  --sm-primary-fg: var(--agy-primary-fg);
+  --sm-error: var(--agy-error);
   --sm-success: #258f4e;
   --sm-warning: #b8760e;
-  --sm-info: #0277bd;
+  --sm-info: var(--agy-info);
 
-  --sm-hover: color-mix(in srgb, var(--sm-fg) 6%, transparent);
-  --sm-field: color-mix(in srgb, var(--sm-fg) 5%, transparent);
-  --sm-badge-bg: color-mix(in srgb, var(--sm-fg) 7.5%, transparent);
-  --sm-ring: color-mix(in srgb, var(--sm-primary) 65%, transparent);
+  --sm-hover: var(--agy-hover);
+  --sm-field: var(--agy-field);
+  --sm-badge-bg: var(--agy-badge-bg);
+  --sm-ring: var(--agy-ring);
 
   /* Terminal ANSI / ESP-IDF log colors (light theme) */
   --ansi-red: #c62828;
@@ -33,24 +32,14 @@
   --ansi-cyan: #007c91;
   --ansi-gray: #6e7781;
 
-  --sm-font: var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
-  --sm-mono: var(--editor-font-family, ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace);
-
-  --r-sm: 4px;
-  --r-md: 6px;
-  --r-lg: 8px;
+  --sm-font: var(--agy-font);
+  --sm-mono: var(--agy-mono);
 }
 
 :root[data-theme="dark"] {
-  color-scheme: dark;
   --sm-term-bg: color-mix(in srgb, var(--sm-bg) 82%, #000000 18%);
-  --sm-error: var(--error, #f87171);
   --sm-success: #4ade80;
   --sm-warning: #f59e0b;
-  --sm-info: #38bdf8;
-  --sm-hover: color-mix(in srgb, var(--sm-fg) 8%, transparent);
-  --sm-field: color-mix(in srgb, var(--sm-fg) 7.5%, transparent);
-  --sm-badge-bg: color-mix(in srgb, var(--sm-fg) 10%, transparent);
 
   /* Terminal ANSI / ESP-IDF log colors (dark theme) */
   --ansi-red: #f87171;
@@ -77,10 +66,6 @@ html, body {
   font-size: 12.5px;
   line-height: 1.4;
   -webkit-font-smoothing: antialiased;
-}
-
-.hidden {
-  display: none !important;
 }
 
 button, input, select {
