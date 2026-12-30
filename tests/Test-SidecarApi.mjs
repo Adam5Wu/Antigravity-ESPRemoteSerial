@@ -1,13 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import vm from 'node:vm';
 
+import { createEnvGuard } from '../shared/test/headlessBrowser.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 import { getAntigravityAppDataDir } from '../shared/js/dataDir.mjs';
 import { writeJsonAtomicSync } from '../shared/js/fsAtomic.mjs';
@@ -43,38 +42,17 @@ import * as uiApiMod from '../sidecars/monitor/uiApi.mjs';
 import { buildMergedTargets, renderIndexHtml } from '../sidecars/monitor/uiApi.mjs';
 import { createSidecarApp, startSidecar } from '../sidecars/monitor/main.mjs';
 import { SidecarApp as MockSdkSidecarApp, Response as MockSdkResponse } from '../shared/test/mockSidecarSdk.mjs';
+import {
+  PY_FILETIME_SNIPPET,
+  REPO_ROOT,
+  SERIAL_MONITOR_PY,
+  TOOLS_DIR,
+  createTempEnv,
+  queryPidFiletime,
+  readPluginPanelVersion,
+} from './lib/brokerFixture.mjs';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = join(__dirname, '..');
-const TOOLS_DIR = join(REPO_ROOT, 'tools');
-const SERIAL_MONITOR_PY = join(TOOLS_DIR, 'serial_monitor.py');
-
-function createTempEnv() {
-  const root = mkdtempSync(join(tmpdir(), 'smon_api_test_'));
-  const appData = join(root, 'app_data');
-  mkdirSync(appData, { recursive: true });
-  return { root, appData };
-}
-
-const PY_FILETIME_SNIPPET = `
-try:
-    from _serial_monitor.win32_proc import get_process_start_filetime_utc
-except ImportError:
-    from serial_monitor import get_process_start_filetime_utc
-`.trim();
-
-function queryPidFiletime(py, pid) {
-  const code = [
-    'import sys',
-    'sys.path.insert(0, sys.argv[1])',
-    PY_FILETIME_SNIPPET,
-    'print(get_process_start_filetime_utc(int(sys.argv[2])))',
-  ].join('\n');
-  return execFileSync(py, ['-B', '-c', code, TOOLS_DIR, String(pid)], {
-    windowsHide: true,
-    encoding: 'utf-8',
-  }).trim();
-}
+const EXPECTED_PANEL_VERSION = readPluginPanelVersion();
 
 registerOrderedTests(
   test,
@@ -82,10 +60,12 @@ registerOrderedTests(
     {
       name: 'paths.mjs: getAntigravityAppDataDir / resolveDataDir / buildCliChildEnv / sync resolveBrokerPaths / async discoverPythonExecutable',
       fn: async () => {
-  const { root, appData } = createTempEnv();
-  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
-  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  const prevPy = process.env.SERIAL_MONITOR_PYTHON;
+  const { root, appData } = createTempEnv('smon_api_test_');
+  const envGuard = createEnvGuard([
+    'ANTIGRAVITY_APP_DATA_DIR',
+    'ANTIGRAVITY_EXECUTABLE_DATA_DIR',
+    'SERIAL_MONITOR_PYTHON',
+  ]);
   try {
     process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -152,12 +132,7 @@ registerOrderedTests(
     );
     assert.equal(resolveBrokerPaths().pythonExe, process.execPath);
   } finally {
-    if (prevPy === undefined) delete process.env.SERIAL_MONITOR_PYTHON;
-    else process.env.SERIAL_MONITOR_PYTHON = prevPy;
-    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
-    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
-    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
       },
@@ -165,16 +140,18 @@ registerOrderedTests(
     {
       name: 'brokerIpc.mjs & uiApi.mjs: listActiveBrokers, findActiveBroker, indexActiveBrokersByKey, and buildMergedTargets discover Python broker across differing TEMP dirs',
       fn: async () => {
-  const { root, appData } = createTempEnv();
+  const { root, appData } = createTempEnv('smon_api_test_');
   const tempA = join(root, 'tempA');
   const tempB = join(root, 'tempB');
   mkdirSync(tempA, { recursive: true });
   mkdirSync(tempB, { recursive: true });
 
-  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
-  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  const prevTemp = process.env.TEMP;
-  const prevTmp = process.env.TMP;
+  const envGuard = createEnvGuard([
+    'ANTIGRAVITY_APP_DATA_DIR',
+    'ANTIGRAVITY_EXECUTABLE_DATA_DIR',
+    'TEMP',
+    'TMP',
+  ]);
   const py = await discoverPythonExecutable();
 
   const mockSockets = new Set();
@@ -194,7 +171,7 @@ registerOrderedTests(
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     const stateStore = createStateStore(join(appData, 'sidecar_data', 'serial-monitor', 'monitor', 'data', 'state.json'));
 
-    execFileSync(py, [SERIAL_MONITOR_PY, 'ensure', '--port', portUrl, '--idle-timeout', '30'], {
+    execFileSync(py, ['-B', SERIAL_MONITOR_PY, 'ensure', '--port', portUrl, '--idle-timeout', '30'], {
       env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData, TEMP: tempA, TMP: tempA },
       windowsHide: true,
       timeout: 15_000,
@@ -229,7 +206,7 @@ registerOrderedTests(
   } finally {
     mgr.closeAll();
     try {
-      execFileSync(py, [SERIAL_MONITOR_PY, 'stop', '--port', portUrl], {
+      execFileSync(py, ['-B', SERIAL_MONITOR_PY, 'stop', '--port', portUrl], {
         env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData },
         windowsHide: true,
         timeout: 5_000,
@@ -239,14 +216,7 @@ registerOrderedTests(
     }
     for (const s of mockSockets) s.destroy();
     await new Promise((r) => mockSrv.close(r));
-    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
-    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
-    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
-    if (prevTemp === undefined) delete process.env.TEMP;
-    else process.env.TEMP = prevTemp;
-    if (prevTmp === undefined) delete process.env.TMP;
-    else process.env.TMP = prevTmp;
+    envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
       },
@@ -254,9 +224,8 @@ registerOrderedTests(
     {
       name: 'brokerIpc.mjs: listActiveBrokers surfaces live unresponsive broker and stop falls back to serial_monitor.py stop',
       fn: async () => {
-  const { root, appData } = createTempEnv();
-  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
-  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const { root, appData } = createTempEnv('smon_api_test_');
+  const envGuard = createEnvGuard(['ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_EXECUTABLE_DATA_DIR']);
   const py = await discoverPythonExecutable();
 
   const portUrl = 'rfc2217://127.0.0.1:54321?ign_set_control';
@@ -295,7 +264,7 @@ while True:
 
   const child = spawn(
     py,
-    ['-c', helperScript, TOOLS_DIR, key, portUrl, join(root, 'helper.log'), statePath],
+    ['-B', '-c', helperScript, TOOLS_DIR, key, portUrl, join(root, 'helper.log'), statePath],
     {
       env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData },
       windowsHide: true,
@@ -337,10 +306,7 @@ while True:
   } finally {
     mgr.closeAll();
     if (child.exitCode === null) child.kill();
-    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
-    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
-    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
       },
@@ -348,11 +314,13 @@ while True:
     {
       name: 'brokerIpc.mjs: _probe-pid invokes BUNDLED_SCRIPT_PATH even when SERIAL_MONITOR_SCRIPT points to a dummy script',
       fn: async () => {
-  const { root, appData } = createTempEnv();
-  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
-  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  const prevScript = process.env.SERIAL_MONITOR_SCRIPT;
-  const prevPath = process.env.PATH;
+  const { root, appData } = createTempEnv('smon_api_test_');
+  const envGuard = createEnvGuard([
+    'ANTIGRAVITY_APP_DATA_DIR',
+    'ANTIGRAVITY_EXECUTABLE_DATA_DIR',
+    'SERIAL_MONITOR_SCRIPT',
+    'PATH',
+  ]);
 
   const runtimeDir = join(appData, 'sidecar_data', 'serial-monitor', 'monitor', 'data', 'runtime');
   mkdirSync(runtimeDir, { recursive: true });
@@ -401,14 +369,7 @@ while True:
     assert.equal(brokers[0].unresponsive, true);
   } finally {
     if (victim.exitCode === null) victim.kill();
-    if (prevPath === undefined) delete process.env.PATH;
-    else process.env.PATH = prevPath;
-    if (prevScript === undefined) delete process.env.SERIAL_MONITOR_SCRIPT;
-    else process.env.SERIAL_MONITOR_SCRIPT = prevScript;
-    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
-    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
-    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
       },
@@ -416,10 +377,12 @@ while True:
     {
       name: 'brokerIpc.mjs: ensureBroker reuses valid broker JSON stdout directly and falls back when stdout is malformed',
       fn: async () => {
-  const { root, appData } = createTempEnv();
-  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
-  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  const prevScript = process.env.SERIAL_MONITOR_SCRIPT;
+  const { root, appData } = createTempEnv('smon_api_test_');
+  const envGuard = createEnvGuard([
+    'ANTIGRAVITY_APP_DATA_DIR',
+    'ANTIGRAVITY_EXECUTABLE_DATA_DIR',
+    'SERIAL_MONITOR_SCRIPT',
+  ]);
   const py = await discoverPythonExecutable();
   const runtimeDir = join(appData, 'sidecar_data', 'serial-monitor', 'monitor', 'data', 'runtime');
   mkdirSync(runtimeDir, { recursive: true });
@@ -471,12 +434,7 @@ while True:
   } finally {
     for (const s of pingSockets) s.destroy();
     await new Promise((r) => pingSrv.close(r));
-    if (prevScript === undefined) delete process.env.SERIAL_MONITOR_SCRIPT;
-    else process.env.SERIAL_MONITOR_SCRIPT = prevScript;
-    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
-    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
-    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
       },
@@ -484,10 +442,12 @@ while True:
     {
       name: 'brokerIpc.mjs: listActiveBrokers rejects mismatched or missing startFileTimeUtc even when SERIAL_MONITOR_PYTHON fails',
       fn: async () => {
-  const { root, appData } = createTempEnv();
-  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
-  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  const prevPy = process.env.SERIAL_MONITOR_PYTHON;
+  const { root, appData } = createTempEnv('smon_api_test_');
+  const envGuard = createEnvGuard([
+    'ANTIGRAVITY_APP_DATA_DIR',
+    'ANTIGRAVITY_EXECUTABLE_DATA_DIR',
+    'SERIAL_MONITOR_PYTHON',
+  ]);
 
   const runtimeDir = join(appData, 'sidecar_data', 'serial-monitor', 'monitor', 'data', 'runtime');
   mkdirSync(runtimeDir, { recursive: true });
@@ -539,12 +499,7 @@ while True:
     }
   } finally {
     if (victim.exitCode === null) victim.kill();
-    if (prevPy === undefined) delete process.env.SERIAL_MONITOR_PYTHON;
-    else process.env.SERIAL_MONITOR_PYTHON = prevPy;
-    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
-    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
-    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
       },
@@ -552,11 +507,13 @@ while True:
     {
       name: 'brokerIpc.mjs: listActiveBrokers safely cleans up stale mon_*.json while preserving malformed, replaced, and unprobed files',
       fn: async () => {
-  const { root, appData } = createTempEnv();
-  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
-  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  const prevPy = process.env.SERIAL_MONITOR_PYTHON;
-  const prevPath = process.env.PATH;
+  const { root, appData } = createTempEnv('smon_api_test_');
+  const envGuard = createEnvGuard([
+    'ANTIGRAVITY_APP_DATA_DIR',
+    'ANTIGRAVITY_EXECUTABLE_DATA_DIR',
+    'SERIAL_MONITOR_PYTHON',
+    'PATH',
+  ]);
 
   const runtimeDir = join(appData, 'sidecar_data', 'serial-monitor', 'monitor', 'data', 'runtime');
   const locksDir = join(root, 'fake_ram', 'plugins', 'serial-monitor', '.locks');
@@ -683,14 +640,7 @@ while True:
   } finally {
     await new Promise((r) => raceSrv.close(r));
     if (victim.exitCode === null) victim.kill();
-    if (prevPath === undefined) delete process.env.PATH;
-    else process.env.PATH = prevPath;
-    if (prevPy === undefined) delete process.env.SERIAL_MONITOR_PYTHON;
-    else process.env.SERIAL_MONITOR_PYTHON = prevPy;
-    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
-    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
-    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
       },
@@ -698,9 +648,8 @@ while True:
     {
       name: 'main.mjs & uiApi.mjs: startSidecar DI, /, /styles.css, /app.js Cache-Control: no-store and ?v= cache-busting',
       fn: async () => {
-  const { root, appData } = createTempEnv();
-  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
-  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const { root, appData } = createTempEnv('smon_api_test_');
+  const envGuard = createEnvGuard(['ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_EXECUTABLE_DATA_DIR']);
   let handle = null;
 
   try {
@@ -731,7 +680,12 @@ while True:
     assert.match(resRoot.headers.get('content-type') || '', /^text\/html\b/i);
 
     const html = await resRoot.text();
-    assert.match(html, /<span\b[^>]*\bid="panel-version"[^>]*>v3\.0\.0<\/span>/, 'GET / must render #panel-version with v3.0.0');
+    const escapedVersion = EXPECTED_PANEL_VERSION.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    assert.match(
+      html,
+      new RegExp(`<span\\b[^>]*\\bid="panel-version"[^>]*>${escapedVersion}</span>`),
+      `GET / must render #panel-version with ${EXPECTED_PANEL_VERSION}`
+    );
     assert.equal(html.includes('<!--SIDECAR_VERSION-->'), false, 'GET / must replace SIDECAR_VERSION placeholder');
     const cssMatch = /href="(\/styles\.css\?v=([a-z0-9]+))"/i.exec(html);
     const jsMatch = /<script\b[^>]*\bsrc="(\/app\.js\?v=([a-z0-9]+))"[^>]*>/i.exec(html);
@@ -771,10 +725,7 @@ while True:
     if (handle) {
       await handle.close();
     }
-    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
-    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
-    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
       },
@@ -851,9 +802,8 @@ while True:
     );
   }
 
-  const { root, appData } = createTempEnv();
-  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
-  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const { root, appData } = createTempEnv('smon_api_test_');
+  const envGuard = createEnvGuard(['ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_EXECUTABLE_DATA_DIR']);
   let handle = null;
   try {
     process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
@@ -881,10 +831,7 @@ while True:
     assert.equal(j2.ok, true);
   } finally {
     if (handle) await handle.close();
-    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
-    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
-    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
       },
@@ -892,9 +839,8 @@ while True:
     {
       name: 'POST /api/targets returns saved target set membership and POST /api/targets/sort persists sort config without sorting backend',
       fn: async () => {
-  const { root, appData } = createTempEnv();
-  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
-  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const { root, appData } = createTempEnv('smon_api_test_');
+  const envGuard = createEnvGuard(['ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_EXECUTABLE_DATA_DIR']);
   let handle = null;
 
   try {
@@ -988,10 +934,7 @@ while True:
     assert.equal(descJson.targets, undefined);
   } finally {
     if (handle) await handle.close();
-    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
-    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
-    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
       },
@@ -999,9 +942,8 @@ while True:
     {
       name: 'uiApi & stateStore: unread preservation on sort/save/delete, rename createdAt & nickname clear, HTTP 400 baud validation, atomic JSON & camelCase wire schema',
       fn: async () => {
-  const { root, appData } = createTempEnv();
-  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
-  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const { root, appData } = createTempEnv('smon_api_test_');
+  const envGuard = createEnvGuard(['ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_EXECUTABLE_DATA_DIR']);
   const py = await discoverPythonExecutable();
 
   const mockSockets = new Set();
@@ -1020,7 +962,7 @@ while True:
     process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
 
-    execFileSync(py, [SERIAL_MONITOR_PY, 'ensure', '--port', portUrl, '--idle-timeout', '30'], {
+    execFileSync(py, ['-B', SERIAL_MONITOR_PY, 'ensure', '--port', portUrl, '--idle-timeout', '30'], {
       env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData },
       windowsHide: true,
       timeout: 15_000,
@@ -1171,7 +1113,7 @@ while True:
   } finally {
     if (handle) await handle.close();
     try {
-      execFileSync(py, [SERIAL_MONITOR_PY, 'stop', '--port', portUrl], {
+      execFileSync(py, ['-B', SERIAL_MONITOR_PY, 'stop', '--port', portUrl], {
         env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData },
         windowsHide: true,
         timeout: 5_000,
@@ -1181,10 +1123,7 @@ while True:
     }
     for (const s of mockSockets) s.destroy();
     await new Promise((r) => mockSrv.close(r));
-    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
-    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
-    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
       },
@@ -1192,9 +1131,8 @@ while True:
     {
       name: 'Zero JSON GET routes: /api/targets and /api/stream require POST + token; 405 on GET; 401 unauthenticated',
       fn: async () => {
-  const { root, appData } = createTempEnv();
-  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
-  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const { root, appData } = createTempEnv('smon_api_test_');
+  const envGuard = createEnvGuard(['ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_EXECUTABLE_DATA_DIR']);
   let handle = null;
 
   try {
@@ -1257,10 +1195,7 @@ while True:
     assert.equal(missingErr.code, 'MISSING_TARGET_KEY');
   } finally {
     if (handle) await handle.close();
-    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
-    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
-    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
       },
@@ -1268,9 +1203,8 @@ while True:
     {
       name: 'paths.mjs and tools/_serial_monitor/paths.py resolve identical sidecar data directories',
       fn: async () => {
-  const { root, appData } = createTempEnv();
-  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
-  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const { root, appData } = createTempEnv('smon_api_test_');
+  const envGuard = createEnvGuard(['ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_EXECUTABLE_DATA_DIR']);
   const py = await discoverPythonExecutable();
 
   try {
@@ -1304,10 +1238,7 @@ while True:
     assert.equal(resolveDataDir().toLowerCase(), customExecDir.toLowerCase());
     assert.equal(resolveDataDir().toLowerCase(), pyCase3.data.toLowerCase());
   } finally {
-    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
-    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
-    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
       },

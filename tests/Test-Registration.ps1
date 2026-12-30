@@ -14,39 +14,17 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $registerScript = Join-Path $repoRoot 'Register-Plugin.ps1'
 $safeDeletePath = Join-Path $repoRoot 'shared\ps\SafeDelete.ps1'
 $cliResolversPath = Join-Path $repoRoot 'shared\test\TestCliResolvers.ps1'
-$testOrderPath = Join-Path $repoRoot 'shared\test\TestOrder.ps1'
-foreach ($reqHelper in @($safeDeletePath, $cliResolversPath, $testOrderPath)) {
+$testAssertionsPath = Join-Path $repoRoot 'shared\test\TestAssertions.ps1'
+foreach ($reqHelper in @($safeDeletePath, $cliResolversPath, $testAssertionsPath)) {
     if (-not [System.IO.File]::Exists($reqHelper)) {
         throw "Missing shared helper at '$reqHelper'."
     }
 }
 . $safeDeletePath
 . $cliResolversPath
-. $testOrderPath
+. $testAssertionsPath
 
-$passed = 0
-$failed = 0
-$registeredCases = New-Object System.Collections.Generic.List[object]
-
-function Assert-Test {
-    param([string]$Name, [scriptblock]$Body)
-    $registeredCases.Add([pscustomobject]@{
-        Name = $Name
-        Body = $Body
-    })
-}
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) { throw $Message }
-}
-
-function Assert-Equal {
-    param($Actual, $Expected, [string]$Message)
-    if ($Actual -ne $Expected) {
-        throw "$Message (expected='$Expected', actual='$Actual')"
-    }
-}
+Initialize-TestSuiteState
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("esprs_test_reg_" + [Guid]::NewGuid().ToString('N'))
 [System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
@@ -54,7 +32,7 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
 
 try {
-    Assert-Test '1. Assert-SafePluginRoot blocks non-empty non-serial-monitor dirs without -Force' {
+    Register-TestCase -Name '1. Assert-SafePluginRoot blocks non-empty non-serial-monitor dirs without -Force' -Body {
         $foreignDir = Join-Path $testRoot 'foreign_nonempty'
         [System.IO.Directory]::CreateDirectory($foreignDir) | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $foreignDir 'keep_me.txt'), 'important user data', $utf8NoBom)
@@ -116,7 +94,7 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $foreignDir 'plugin.json'))) '-Force must allow installing into non-empty non-serial-monitor dir'
     }
 
-    Assert-Test '2. Copy mode bundles required/optional/globs, excludes PNGs, and writes atomic sidecar.json' {
+    Register-TestCase -Name '2. Copy mode bundles required/optional/globs, excludes PNGs, and writes atomic sidecar.json' -Body {
         $copyDir = Join-Path $testRoot 'copy_bundle'
         & $registerScript -PluginRoot $copyDir | Out-Null
 
@@ -208,7 +186,7 @@ try {
         Assert-Equal $tmpFiles.Count 0 'No sidecar.json.tmp.* files may remain'
     }
 
-    Assert-Test '3. -LinkSource junctions tools/, prunes sidecar files, omits SERIAL_MONITOR_SCRIPT, and switches back safely' {
+    Register-TestCase -Name '3. -LinkSource junctions tools/, prunes sidecar files, omits SERIAL_MONITOR_SCRIPT, and switches back safely' -Body {
         $linkDir = Join-Path $testRoot 'link_source_target'
 
         # Start in copy mode and seed runtime state
@@ -255,7 +233,7 @@ try {
         Assert-True ($null -eq $sidecarAfter.env.PSObject.Properties['SERIAL_MONITOR_SCRIPT']) 'Switching back to copy mode must omit SERIAL_MONITOR_SCRIPT'
     }
 
-    Assert-Test '4. Stale files, PNGs, __pycache__/*.pyc, and bottom-up empty subdirs are pruned' {
+    Register-TestCase -Name '4. Stale files, PNGs, __pycache__/*.pyc, and bottom-up empty subdirs are pruned' -Body {
         $pruneDir = Join-Path $testRoot 'prune_target'
         & $registerScript -PluginRoot $pruneDir | Out-Null
 
@@ -307,7 +285,7 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $pruneDir 'tools\serial_monitor.py'))) 'tools\serial_monitor.py must remain'
     }
 
-    Assert-Test '5. Mock source fixture verifies CHANGELOG/LICENSE/docs/_serial_monitor/*.mjs/shared bundling & stale removal' {
+    Register-TestCase -Name '5. Mock source fixture verifies CHANGELOG/LICENSE/docs/_serial_monitor/*.mjs/shared bundling & stale removal' -Body {
         $mockSrc = Join-Path $testRoot 'mock_src'
         $mockDest = Join-Path $testRoot 'mock_dest'
         foreach ($d in @(
@@ -409,7 +387,7 @@ try {
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $mockDest 'tools\__pycache__'))) 'tools\__pycache__\ and *.pyc must be pruned'
     }
 
-    Assert-Test '6. Standalone unpacked release zip registers cleanly and runs without git or submodule' {
+    Register-TestCase -Name '6. Standalone unpacked release zip registers cleanly and runs without git or submodule' -Body {
         $buildRel = Join-Path $repoRoot 'shared\ps\Build-PluginRelease.ps1'
         Assert-True ([System.IO.File]::Exists($buildRel)) 'shared\ps\Build-PluginRelease.ps1 must exist'
 
@@ -420,8 +398,18 @@ try {
         & $buildRel -RepoRoot $repoRoot -TagName $tagVer -OutputDir $distOut -SharedInclude @('py/*.py') | Out-Null
         $pluginIdVal = if ($manifestObj.PSObject.Properties['id'] -and $manifestObj.id) { [string]$manifestObj.id } else { [string]$manifestObj.name }
         $zipPath = Join-Path $distOut "$pluginIdVal-$tagVer.zip"
+        $sumsPath = Join-Path $distOut 'SHA256SUMS.txt'
         Assert-True ([System.IO.File]::Exists($zipPath)) "Release zip missing: $zipPath"
-        Assert-True ([System.IO.File]::Exists((Join-Path $distOut 'SHA256SUMS.txt'))) 'SHA256SUMS.txt missing'
+        Assert-True ([System.IO.File]::Exists($sumsPath)) 'SHA256SUMS.txt missing'
+
+        $zipFileName = [System.IO.Path]::GetFileName($zipPath)
+        $sumsLines = @([System.IO.File]::ReadAllLines($sumsPath, $utf8Strict))
+        $zipSumLine = $sumsLines | Where-Object { $_ -match ("^([0-9a-fA-F]{64})\s+\*?" + [regex]::Escape($zipFileName) + "$") } | Select-Object -First 1
+        Assert-True (-not [string]::IsNullOrWhiteSpace($zipSumLine)) "SHA256SUMS.txt missing digest entry for '$zipFileName'"
+        $null = $zipSumLine -match '^([0-9a-fA-F]{64})\s+'
+        $expectedHash = $Matches[1].ToLowerInvariant()
+        $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        Assert-Equal $actualHash $expectedHash 'Release zip SHA256 digest must match SHA256SUMS.txt'
 
         $unpackedDir = Join-Path $testRoot 'unpacked_rel'
         Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -431,6 +419,10 @@ try {
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir 'shared\.git'))) 'Release zip must not contain shared\.git'
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir 'shared\test'))) 'Release zip must not contain shared\test'
         Assert-True (-not [System.IO.File]::Exists((Join-Path $unpackedDir 'shared\ps\TestRamScratch.ps1'))) 'Release zip must not contain shared\ps\TestRamScratch.ps1'
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $unpackedDir 'TODO.md'))) 'Release zip must not contain TODO.md'
+        Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir 'tests'))) 'Release zip must not contain tests/'
+        $unpackedPanelPngs = @(Get-ChildItem -LiteralPath (Join-Path $unpackedDir 'assets') -Filter 'panel-*.png' -File -ErrorAction SilentlyContinue)
+        Assert-Equal $unpackedPanelPngs.Count 0 'Release zip must not contain assets/panel-*.png'
 
         $standaloneDest = Join-Path $testRoot 'standalone_installed'
         & (Join-Path $unpackedDir 'Register-Plugin.ps1') -PluginRoot $standaloneDest | Out-Null
@@ -455,20 +447,77 @@ try {
             $probeJson = ($probeOut | Out-String) | ConvertFrom-Json
             Assert-True ([bool]$probeJson.ok) 'Standalone installed serial_monitor.py _probe-pid must return ok=true'
         }
+
+        $nodeCmd = Resolve-AgyNodeCommand -AllowSystemNodeFallback
+        $nodeLaunch = Resolve-NodeLaunchSpec -NodePath $nodeCmd
+        $sidecarRoot = Join-Path $standaloneDest 'sidecars\monitor'
+        $mainMjsPath = Join-Path $sidecarRoot 'main.mjs'
+        $uiApiMjsPath = Join-Path $sidecarRoot 'uiApi.mjs'
+        $classicBundlePath = Join-Path $standaloneDest 'shared\js\classicUiBundle.mjs'
+        $sharedUiRoot = Join-Path $standaloneDest 'shared\ui'
+        $smokeScriptPath = Join-Path $testRoot 'smoke_main.mjs'
+        $smokeScript = @'
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import vm from 'node:vm';
+
+const [sidecarRoot, mainPath, uiApiPath, bundlePath, sharedUiRoot, expectedVer] = process.argv.slice(2);
+const mainMod = await import(pathToFileURL(mainPath).href);
+assert.equal(typeof mainMod.createSidecarApp, 'function', 'main.mjs must export createSidecarApp');
+assert.equal(typeof mainMod.startSidecar, 'function', 'main.mjs must export startSidecar');
+
+const uiApiMod = await import(pathToFileURL(uiApiPath).href);
+const bundleMod = await import(pathToFileURL(bundlePath).href);
+const bundle = bundleMod.buildClassicUiBundle({
+  entryPath: join(sidecarRoot, 'app.js'),
+  allowedRoots: [sidecarRoot, sharedUiRoot],
+});
+assert.ok(bundle.code.length > 0 && bundle.hash, 'classicUiBundle must build non-empty code and hash');
+new vm.Script(bundle.code, { filename: 'app.js' });
+
+const html = uiApiMod.renderIndexHtml(sidecarRoot);
+assert.ok(html.includes(expectedVer), `renderIndexHtml must include ${expectedVer}`);
+assert.equal(html.includes('<!--SIDECAR_VERSION-->'), false, 'renderIndexHtml must replace SIDECAR_VERSION');
+assert.ok(/src="\/app\.js\?v=[a-z0-9]+"/i.test(html), 'renderIndexHtml must cache-bust /app.js');
+'@
+        [System.IO.File]::WriteAllText($smokeScriptPath, $smokeScript, $utf8NoBom)
+
+        $nodeArgs = @($smokeScriptPath, $sidecarRoot, $mainMjsPath, $uiApiMjsPath, $classicBundlePath, $sharedUiRoot, $tagVer)
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        if ($nodeLaunch.UseCmd) {
+            $psi.FileName = 'cmd.exe'
+            $psi.Arguments = '/d /c "' + (Join-NativeCommandArgs -Arguments (@($nodeLaunch.CmdPath) + $nodeArgs)) + '"'
+        }
+        else {
+            $psi.FileName = $nodeLaunch.FilePath
+            $psi.Arguments = Join-NativeCommandArgs -Arguments $nodeArgs
+        }
+        $psi.WorkingDirectory = $standaloneDest
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        foreach ($lk in $nodeLaunch.Env.Keys) {
+            $psi.EnvironmentVariables[$lk] = $nodeLaunch.Env[$lk]
+        }
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        try {
+            Assert-True ($proc.Start()) 'Failed starting Node for standalone main.mjs smoke check'
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            Assert-True ($proc.WaitForExit(30000)) 'Standalone main.mjs smoke check timed out'
+            $smokeOut = $outTask.Result
+            $smokeErr = $errTask.Result
+            Assert-Equal $proc.ExitCode 0 "Standalone unpacked main.mjs + classic-UI bundle smoke check failed: $smokeErr $smokeOut"
+        }
+        finally {
+            try { $proc.Dispose() } catch {}
+        }
     }
 
-    Invoke-OrderedTestCases -Cases @($registeredCases.ToArray()) -Salt 'Test-Registration' -InvokeCase {
-        param($Case)
-        try {
-            & $Case.Body
-            Write-Host "[PASS] $($Case.Name)" -ForegroundColor Green
-            $script:passed++
-        }
-        catch {
-            Write-Host "[FAIL] $($Case.Name): $($_.Exception.Message)" -ForegroundColor Red
-            $script:failed++
-        }
-    }
+    Invoke-RegisteredTestCases -Salt 'Test-Registration'
 }
 finally {
     if (Test-Path -LiteralPath $testRoot) {
@@ -476,9 +525,4 @@ finally {
     }
 }
 
-Write-Host ""
-Write-Host ("Registration Summary: {0} passed, {1} failed." -f $passed, $failed) -ForegroundColor Cyan
-if ($failed -gt 0) {
-    exit 1
-}
-exit 0
+Complete-TestSuite -SuiteName 'Registration'

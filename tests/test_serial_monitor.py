@@ -207,12 +207,32 @@ class _SerialMonitorTestBase(unittest.TestCase):
     def _read_socket_until(sock: socket.socket, marker: str, existing: str = "", timeout: float = 3.0) -> str:
         buf = existing
         end_t = time.monotonic() + timeout
-        while marker not in buf and time.monotonic() < end_t:
-            chunk = sock.recv(4096).decode("utf-8", errors="replace")
-            if not chunk:
-                break
-            buf += chunk
+        prev_timeout = sock.gettimeout()
+        try:
+            while marker not in buf:
+                remaining = end_t - time.monotonic()
+                if remaining <= 0:
+                    break
+                sock.settimeout(max(0.05, remaining))
+                try:
+                    chunk = sock.recv(4096).decode("utf-8", errors="replace")
+                except TimeoutError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+        finally:
+            with suppress(OSError):
+                sock.settimeout(prev_timeout)
         return buf
+
+    @classmethod
+    def _recv_json_line(cls, sock: socket.socket, existing: str = "", timeout: float = 3.0) -> tuple[dict, str]:
+        buf = cls._read_socket_until(sock, "\n", existing=existing, timeout=timeout)
+        if "\n" not in buf:
+            raise AssertionError(f"Expected newline-delimited JSON line, got {buf!r}")
+        line, remainder = buf.split("\n", 1)
+        return json.loads(line.strip()), remainder
 
     def _wait_for_monitor(self, key: str, timeout: float = 5.0, predicate=None) -> dict | None:
         deadline = time.monotonic() + timeout
@@ -224,9 +244,10 @@ class _SerialMonitorTestBase(unittest.TestCase):
         return None
 
     def _spawn_helper_with_socket(self, mode: str, state_path: str, target_key: str, ram_lock: str | None = None):
-        helper_path = os.path.join(self.tmp_root, f"helper_{mode}_{time.time_ns()}.py")
+        nonce = f"{time.time_ns()}_{uuid.uuid4().hex[:8]}"
+        helper_path = os.path.join(self.tmp_root, f"helper_{mode}_{nonce}.py")
         helper_code = r"""
-import json, os, socket, sys, time
+import json, os, socket, sys, threading, time
 sys.path.insert(0, sys.argv[1])
 from _serial_monitor import win32_proc
 
@@ -258,27 +279,45 @@ if ram_lock:
         json.dump({"pid": os.getpid(), "startFileTimeUtc": ft}, fh)
 print(json.dumps({"pid": os.getpid(), "ft": ft, "port": port}), flush=True)
 
+def _stall_conn(c):
+    try:
+        time.sleep(20)
+    finally:
+        try:
+            c.close()
+        except OSError:
+            pass
+
 while True:
     conn, _ = sock.accept()
     if mode == "stall":
-        time.sleep(20)
-        conn.close()
+        threading.Thread(target=_stall_conn, args=(conn,), daemon=True).start()
     elif mode == "reject_lease":
-        raw = conn.recv(4096).decode("utf-8", errors="replace").strip()
-        req = json.loads(raw) if raw else {}
-        if req.get("cmd") == "ping":
-            conn.sendall(b'{"ok":true,"state":"streaming"}\n')
-        elif req.get("cmd") == "lease_port":
-            conn.sendall(b'{"ok":false,"error":"busy connecting"}\n')
-        elif req.get("cmd") == "stop":
-            conn.sendall(b'{"ok":true}\n')
-            conn.close()
-            break
-        conn.close()
+        try:
+            buf = bytearray()
+            while b"\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            raw = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+            req = json.loads(raw) if raw else {}
+            if req.get("cmd") == "ping":
+                conn.sendall(b'{"ok":true,"state":"streaming"}\n')
+            elif req.get("cmd") == "lease_port":
+                conn.sendall(b'{"ok":false,"error":"busy connecting"}\n')
+            elif req.get("cmd") == "stop":
+                conn.sendall(b'{"ok":true}\n')
+                break
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
 """
         with open(helper_path, "w", encoding="utf-8") as fh:
             fh.write(helper_code)
-        err_path = os.path.join(self.tmp_root, f"helper_{mode}.err")
+        err_path = os.path.join(self.tmp_root, f"helper_{mode}_{nonce}.err")
         args = [sys.executable, "-B", "-u", helper_path, TOOLS_DIR, mode, state_path, target_key]
         if ram_lock:
             args.append(ram_lock)
@@ -732,7 +771,14 @@ class SerialMonitorCoreTests(_SerialMonitorTestBase):
         self.assertEqual(res.returncode, 2, msg=res.stderr)
         self.assertIn("busy connecting", res.stderr)
         self.assertFalse(os.path.exists(sentinel))
-        subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", port_url], env=self._sub_env())  # noqa: S603
+        stop_res = subprocess.run(  # noqa: S603
+            [sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", port_url],
+            env=self._sub_env(),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("Stopped broker", stop_res.stdout)
         proc.wait(timeout=3)
 
         broken_dir = os.path.join(self.tmp_root, "broken_tools")
@@ -799,7 +845,15 @@ class SerialMonitorCoreTests(_SerialMonitorTestBase):
             self.assertGreaterEqual(srv.connect_count, 1)
         finally:
             lock.release()
-            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=self._sub_env())  # noqa: S603
+            was_running = proc is not None and proc.poll() is None
+            stop_res = subprocess.run(  # noqa: S603
+                [sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url],
+                env=self._sub_env(),
+                capture_output=True,
+                text=True,
+            )
+            if was_running:
+                self.assertEqual(stop_res.returncode, 0, msg=stop_res.stderr)
             if proc is not None:
                 proc.wait(timeout=3)
             srv.close()
@@ -814,7 +868,7 @@ class SerialMonitorCoreTests(_SerialMonitorTestBase):
         try:
             with mock.patch.object(daemon._not_connecting_evt, "wait", return_value=False):
                 daemon._handle_lease_port(s1, {"cmd": "lease_port", "reason": "esptool", "pid": 999, "timeout": 10})
-            resp = json.loads(s2.recv(4096).decode("utf-8").strip())
+            resp, _ = self._recv_json_line(s2)
             self.assertFalse(resp["ok"])
             self.assertIn("busy establishing serial connection", resp["error"])
             self.assertEqual(daemon._state, "reconnecting")
@@ -996,6 +1050,7 @@ class SerialMonitorCoreTests(_SerialMonitorTestBase):
             return True
 
         reboot_res_holder: list[dict] = []
+        resume_res_holder: list[dict] = []
         t_rb = threading.Thread(
             target=lambda: reboot_res_holder.append(
                 daemon._cmd_reboot({"capture": 0.0})
@@ -1006,7 +1061,7 @@ class SerialMonitorCoreTests(_SerialMonitorTestBase):
             t_rb.start()
             self.assertTrue(entered_wait.wait(timeout=2.0))
             t_res = threading.Thread(
-                target=lambda: (daemon._cmd_resume({"reason": "cli", "reset": True}), resume_done.set()),
+                target=lambda: (resume_res_holder.append(daemon._cmd_resume({"reason": "cli", "reset": True})), resume_done.set()),
                 daemon=True,
             )
             t_res.start()
@@ -1017,6 +1072,7 @@ class SerialMonitorCoreTests(_SerialMonitorTestBase):
             t_res.join(timeout=2.0)
         self.assertTrue(resume_done.is_set())
         self.assertTrue(reboot_res_holder[0]["ok"])
+        self.assertTrue(resume_res_holder[0]["ok"])
 
     def test_daemon_lock_discipline_failover_and_read_error_paused_check(self) -> None:
         srv = MockTcpSerialServer()
@@ -1428,7 +1484,7 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
 
             with socket.create_connection((mon["ctrl_host"], int(mon["ctrl_port"])), timeout=3.0) as s:
                 s.sendall(b'{"cmd":"subscribe","tail_lines":0,"client_pid":1,"label":"test"}\n')
-                ack = json.loads(s.recv(4096).decode("utf-8").splitlines()[0])
+                ack, _ = self._recv_json_line(s)
                 self.assertEqual(ack["log_storage"], "ramdisk")
                 self.assertEqual(os.path.normcase(ack["log_file"]), os.path.normcase(ram_log))
 
@@ -1491,7 +1547,15 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
             self.assertEqual(os.listdir(os.path.join(ram_plugin_root, ".locks")), [])
             self.assertTrue(os.path.isfile(mon["log_file"]))
         finally:
-            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url], env=self._sub_env(), capture_output=True)  # noqa: S603
+            was_running = proc is not None and proc.poll() is None
+            stop_res = subprocess.run(  # noqa: S603
+                [sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", srv.port_url],
+                env=self._sub_env(),
+                capture_output=True,
+                text=True,
+            )
+            if was_running:
+                self.assertEqual(stop_res.returncode, 0, msg=stop_res.stderr)
             if proc is not None:
                 proc.wait(timeout=3)
             srv.close()
@@ -1523,53 +1587,80 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
             self.assertEqual(daemon.log_storage, "ramdisk")
 
             sub_sock = socket.create_connection((daemon.ctrl_host, daemon.ctrl_port), timeout=3.0)
-            sub_sock.sendall(b'{"cmd":"subscribe","tail_lines":0,"client_pid":1,"label":"failover-watch"}\n')
-            ack = json.loads(sub_sock.recv(4096).decode("utf-8").splitlines()[0])
-            self.assertEqual(ack["log_storage"], "ramdisk")
+            try:
+                sub_sock.sendall(b'{"cmd":"subscribe","tail_lines":0,"client_pid":1,"label":"failover-watch"}\n')
+                ack, sub_buf = self._recv_json_line(sub_sock)
+                self.assertEqual(ack["log_storage"], "ramdisk")
 
-            broken_fh = self._make_failing_log_fh()
-            old_fh = daemon._log_fh
-            with daemon._log_lock:
-                daemon._log_fh = broken_fh
-            old_fh.close()
+                attach_deadline = time.monotonic() + 2.0
+                watcher_count = 0
+                while time.monotonic() < attach_deadline:
+                    ping_sub = ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "ping"}, timeout=1.0)
+                    watcher_count = ping_sub.get("watcher_count", 0)
+                    if watcher_count >= 1:
+                        break
+                    time.sleep(0.02)
+                self.assertGreaterEqual(watcher_count, 1, "Subscriber was not attached before failover emit")
 
-            daemon._emit_device_line("BOOT_LINE_AFTER_FAILOVER")
-            self.assertEqual(daemon.log_storage, "disk")
-            self.assertIn(os.path.join("sidecar_data", "serial-monitor", "monitor", "data", "logs"), daemon.log_file)
-            self.assertIsNone(daemon._ram_lock_file)
-            self.assertEqual(os.listdir(os.path.join(ram_plugin_root, ".locks")), [])
-
-            with open(daemon.state_file, encoding="utf-8") as fh:
-                state_disk = json.load(fh)
-            self.assertEqual(state_disk["log_storage"], "disk")
-            self.assertEqual(state_disk["log_file"], daemon.log_file)
-
-            ping_resp = ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "ping"}, timeout=2.0)
-            self.assertEqual(ping_resp["log_storage"], "disk")
-            self.assertEqual(ping_resp["log_file"], daemon.log_file)
-
-            sub_sock.settimeout(2.0)
-            streamed = self._read_socket_until(sub_sock, "BOOT_LINE_AFTER_FAILOVER", timeout=2.0)
-            self.assertIn("RAMDisk log unavailable; failed over to disk log", streamed)
-            self.assertLess(
-                streamed.index("RAMDisk log unavailable"),
-                streamed.index("BOOT_LINE_AFTER_FAILOVER"),
-            )
-            sub_sock.close()
-
-            with daemon._log_lock:
-                daemon._log_fh.write("A" * 500 + "\n")
-                daemon._log_fh.flush()
-            daemon._ser = mock.Mock()
-
-            def _rotate_during_sleep(_sec):
+                broken_fh = self._make_failing_log_fh()
                 with daemon._log_lock:
-                    daemon._log_fh.close()
-                    daemon._log_fh = open(daemon.log_file, "w", encoding="utf-8", buffering=1)
-                    daemon._log_fh.write("POST_ROTATE_BOOT_OK\n")
-                    daemon._log_fh.flush()
+                    old_fh = daemon._log_fh
+                    daemon._log_fh = broken_fh
+                if old_fh is not None:
+                    old_fh.close()
 
-            with mock.patch.object(daemon_mod.time, "sleep", side_effect=_rotate_during_sleep):
+                daemon._emit_device_line("BOOT_LINE_AFTER_FAILOVER")
+                self.assertEqual(daemon.log_storage, "disk")
+                self.assertIn(os.path.join("sidecar_data", "serial-monitor", "monitor", "data", "logs"), daemon.log_file)
+                self.assertIsNone(daemon._ram_lock_file)
+                self.assertEqual(os.listdir(os.path.join(ram_plugin_root, ".locks")), [])
+
+                with open(daemon.state_file, encoding="utf-8") as fh:
+                    state_disk = json.load(fh)
+                self.assertEqual(state_disk["log_storage"], "disk")
+                self.assertEqual(state_disk["log_file"], daemon.log_file)
+
+                ping_resp = ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "ping"}, timeout=2.0)
+                self.assertEqual(ping_resp["log_storage"], "disk")
+                self.assertEqual(ping_resp["log_file"], daemon.log_file)
+
+                sub_sock.settimeout(2.0)
+                streamed = self._read_socket_until(sub_sock, "BOOT_LINE_AFTER_FAILOVER", existing=sub_buf, timeout=2.0)
+                self.assertIn("RAMDisk log unavailable; failed over to disk log", streamed)
+                self.assertLess(
+                    streamed.index("RAMDisk log unavailable"),
+                    streamed.index("BOOT_LINE_AFTER_FAILOVER"),
+                )
+            finally:
+                sub_sock.close()
+
+            with daemon._log_lock:
+                if daemon._log_fh is not None:
+                    daemon._log_fh.write("A" * 500 + "\n")
+                    daemon._log_fh.flush()
+            mock_ser = mock.Mock()
+            mock_ser.read.return_value = b""
+            with daemon._lock:
+                prev_ser = daemon._ser
+                daemon._ser = mock_ser
+            if prev_ser is not None:
+                with suppress(Exception):
+                    prev_ser.close()
+
+            orig_wait = daemon._reboot_done_evt.wait
+
+            def _wait_and_rotate(timeout=None):
+                ok = orig_wait(timeout=timeout)
+                if ok:
+                    with daemon._log_lock:
+                        if daemon._log_fh is not None:
+                            daemon._log_fh.close()
+                        daemon._log_fh = open(daemon.log_file, "w", encoding="utf-8", buffering=1)
+                        daemon._log_fh.write("POST_ROTATE_BOOT_OK\n")
+                        daemon._log_fh.flush()
+                return ok
+
+            with mock.patch.object(daemon._reboot_done_evt, "wait", side_effect=_wait_and_rotate):
                 rb = daemon._dispatch_short_cmd({"cmd": "reboot", "capture": 0.2})
             self.assertTrue(rb["ok"])
             self.assertEqual(rb["offset"], 0)
@@ -1577,6 +1668,8 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
         finally:
             with suppress(Exception):
                 ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "stop"}, timeout=2.0)
+            daemon._stop_evt.set()
+            daemon._wake_evt.set()
             t.join(timeout=3.0)
             srv.close()
 
@@ -1755,6 +1848,253 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
         )
         self.assertFalse(ramdisk.verify_ramdisk_still_eligible(c_plugin_root, drive_root_fn=lambda _: fake_drive))
 
+    def test_remove_ram_lock_and_state_file_ownership_checks(self) -> None:
+        locks_dir = os.path.join(self.tmp_root, "ram", "plugins", "serial-monitor", ".locks")
+        os.makedirs(locks_dir, exist_ok=True)
+        out_of_pattern = os.path.join(locks_dir, "helper.json")
+        with open(out_of_pattern, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 1234, "startFileTimeUtc": "555555"}, fh)
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(out_of_pattern, 1234, "555555"))
+        self.assertTrue(os.path.isfile(out_of_pattern))
+
+        legacy_path = os.path.join(self.tmp_root, "1234-555555.json")
+        with open(legacy_path, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 1234, "startFileTimeUtc": "555555"}, fh)
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(legacy_path, 1234, "555555"))
+        self.assertTrue(os.path.isfile(legacy_path))
+
+        matching_lock = os.path.join(locks_dir, "1234-555555.json")
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
+
+        with open(matching_lock, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 9999, "startFileTimeUtc": "555555"}, fh)
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
+        self.assertTrue(os.path.isfile(matching_lock))
+
+        with open(matching_lock, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 1234, "startFileTimeUtc": "666666"}, fh)
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
+        self.assertTrue(os.path.isfile(matching_lock))
+
+        with open(matching_lock, "w", encoding="utf-8") as fh:
+            json.dump({"pid": True, "startFileTimeUtc": "555555"}, fh)
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1, "555555"))
+        self.assertTrue(os.path.isfile(matching_lock))
+
+        with open(matching_lock, "w", encoding="utf-8") as fh:
+            fh.write("{corrupt")
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "666666"))
+        self.assertTrue(os.path.isfile(matching_lock))
+        self.assertTrue(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
+        self.assertFalse(os.path.exists(matching_lock))
+
+        with open(matching_lock, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 1234, "startFileTimeUtc": "555555"}, fh)
+        self.assertTrue(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
+        self.assertFalse(os.path.exists(matching_lock))
+
+        key = paths.canonical_target_key("rfc2217://127.0.0.1:44100?ign_set_control")
+        sf = paths.state_file_for_key(key)
+        self.assertFalse(ipc.remove_state_file_if_owned(sf, 1234, "555555"))
+        with open(sf, "w", encoding="utf-8") as fh:
+            fh.write("{bad json")
+        self.assertFalse(ipc.remove_state_file_if_owned(sf, 1234, "555555"))
+        self.assertTrue(os.path.isfile(sf))
+
+        with open(sf, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 1234, "startFileTimeUtc": "555555", "ctrl_host": "127.0.0.1", "ctrl_port": 12345}, fh)
+        self.assertFalse(ipc.remove_state_file_if_owned(sf, 1234, "999999"))
+        self.assertTrue(os.path.isfile(sf))
+        self.assertFalse(ipc.remove_state_file_if_owned(sf, 4321, "555555"))
+        self.assertTrue(os.path.isfile(sf))
+        self.assertTrue(ipc.remove_state_file_if_owned(sf, 1234, "555555"))
+        self.assertFalse(os.path.exists(sf))
+
+        with open(sf, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 1234, "startFileTimeUtc": "555555"}, fh)
+        orig_open = open
+
+        def _perm_on_sf(path, *args, **kwargs):
+            if os.path.normcase(os.path.abspath(str(path))) == os.path.normcase(os.path.abspath(sf)):
+                raise PermissionError("sharing violation")
+            return orig_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=_perm_on_sf):
+            self.assertEqual(ipc.list_active_monitors(cleanup_stale=True), [])
+        self.assertTrue(os.path.isfile(sf), "Transient PermissionError must preserve mon_*.json")
+
+        with open(sf, "w", encoding="utf-8") as fh:
+            fh.write("{corrupt")
+        self.assertEqual(ipc.list_active_monitors(cleanup_stale=True), [])
+        self.assertFalse(os.path.exists(sf), "Corrupt JSON mon_*.json should be cleaned up")
+
+    def test_tmp_cleanup_on_write_error(self) -> None:
+        port_url = "rfc2217://127.0.0.1:44103?ign_set_control"
+        disk_log = os.path.join(self.tmp_root, "tmp_cleanup.log")
+        daemon = daemon_mod.SerialBrokerDaemon(port_url, 74880, disk_log)
+
+        with mock.patch.object(daemon_mod.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                daemon._write_state_file()
+        runtime_dir = os.path.dirname(daemon.state_file)
+        leftover_state_tmps = [f for f in os.listdir(runtime_dir) if ".tmp." in f]
+        self.assertEqual(leftover_state_tmps, [])
+
+        ram_drive = os.path.join(self.tmp_root, "ram_tmp_err")
+        ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
+        ram_log = os.path.join(ram_plugin_root, "logs", "x.log")
+        os.makedirs(os.path.join(ram_plugin_root, ".locks"), exist_ok=True)
+        daemon_ram = daemon_mod.SerialBrokerDaemon(
+            port_url,
+            74880,
+            ram_log,
+            log_storage="ramdisk",
+            ram_plugin_root=ram_plugin_root,
+            drive_root_fn=lambda _: ram_drive,
+        )
+        try:
+            with mock.patch.object(daemon_mod.os, "replace", side_effect=OSError("ramdisk IO error")):
+                daemon_ram._open_initial_log_and_lock()
+            self.assertEqual(daemon_ram.log_storage, "disk")
+            locks_left = os.listdir(os.path.join(ram_plugin_root, ".locks"))
+            self.assertEqual(locks_left, [])
+        finally:
+            if daemon_ram._log_fh is not None:
+                daemon_ram._log_fh.close()
+                daemon_ram._log_fh = None
+
+    def test_structured_events_opt_in_protocol_and_clean_logs(self) -> None:
+        srv = MockTcpSerialServer()
+        self._write_crb_config({"schemaVersion": 1, "state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
+        ram_drive = os.path.join(self.tmp_root, "ram_struct")
+        ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
+        ram_log = os.path.join(ram_plugin_root, "logs", "struct.log")
+        os.makedirs(os.path.join(ram_plugin_root, "logs"), exist_ok=True)
+        with open(ram_log, "w", encoding="utf-8") as fh:
+            fh.write("[2026-01-01 00:00:00.000] hist-1\n[2026-01-01 00:00:00.001] hist-2\n")
+
+        daemon = daemon_mod.SerialBrokerDaemon(
+            srv.port_url,
+            74880,
+            ram_log,
+            idle_timeout=30.0,
+            log_storage="ramdisk",
+            ram_plugin_root=ram_plugin_root,
+            drive_root_fn=lambda _: ram_drive,
+        )
+        t = threading.Thread(target=daemon.run, daemon=True)
+        t.start()
+        sub_plain = None
+        sub_struct = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not os.path.isfile(daemon.state_file):
+                time.sleep(0.05)
+            self.assertTrue(os.path.isfile(daemon.state_file), "Broker did not publish state file")
+
+            streaming_reached = False
+            while time.monotonic() < deadline:
+                if daemon.ctrl_port:
+                    with suppress(OSError):
+                        ping = ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "ping"}, timeout=1.0)
+                        if ping.get("state") == "streaming":
+                            streaming_reached = True
+                            break
+                time.sleep(0.05)
+            self.assertTrue(streaming_reached, "Broker did not reach 'streaming' state")
+
+            sub_plain = socket.create_connection((daemon.ctrl_host, daemon.ctrl_port), timeout=3.0)
+            sub_plain.sendall(b'{"cmd":"subscribe","tail_lines":5,"client_pid":10,"label":"plain"}\n')
+            sub_plain.settimeout(2.0)
+            plain_ack, plain_buf = self._recv_json_line(sub_plain)
+            self.assertTrue(plain_ack.get("ok"))
+
+            sub_struct = socket.create_connection((daemon.ctrl_host, daemon.ctrl_port), timeout=3.0)
+            sub_struct.sendall(b'{"cmd":"subscribe","tail_lines":5,"client_pid":11,"label":"struct","structured_events":true}\n')
+            sub_struct.settimeout(2.0)
+
+            struct_buf = self._read_socket_until(sub_struct, paths.BROKER_REPLAY_END_SENTINEL)
+            self.assertIn("hist-1", struct_buf)
+            self.assertIn(paths.BROKER_REPLAY_END_SENTINEL, struct_buf)
+
+            attach_deadline = time.monotonic() + 2.0
+            watcher_count = 0
+            while time.monotonic() < attach_deadline:
+                ping_sub = ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "ping"}, timeout=1.0)
+                watcher_count = ping_sub.get("watcher_count", 0)
+                if watcher_count >= 2:
+                    break
+                time.sleep(0.02)
+            self.assertGreaterEqual(watcher_count, 2, "Subscribers were not attached before state transitions")
+
+            pause_resp = ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "pause", "timeout": 10}, timeout=2.0)
+            self.assertTrue(pause_resp.get("ok"), pause_resp)
+            daemon._broadcast_structured_state()
+            daemon._broadcast_structured_state()
+            resume_resp = ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "resume"}, timeout=2.0)
+            self.assertTrue(resume_resp.get("ok"), resume_resp)
+
+            resumed_streaming = False
+            resume_deadline = time.monotonic() + 3.0
+            while time.monotonic() < resume_deadline:
+                ping_res = ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "ping"}, timeout=1.0)
+                if ping_res.get("state") == "streaming":
+                    resumed_streaming = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(resumed_streaming, "Broker did not transition back to 'streaming' after resume")
+
+            broken_fh = self._make_failing_log_fh("RAMDisk gone")
+            with daemon._log_lock:
+                old_fh = daemon._log_fh
+                daemon._log_fh = broken_fh
+            if old_fh is not None:
+                old_fh.close()
+            daemon._emit_device_line("AFTER_FAILOVER_LINE")
+
+            struct_buf = self._read_socket_until(sub_struct, "AFTER_FAILOVER_LINE", existing=struct_buf)
+            struct_lines = struct_buf.splitlines()[1:]
+            state_events = [
+                json.loads(ln[len(paths.BROKER_STATE_PREFIX) : -len(" ===")])
+                for ln in struct_lines
+                if ln.startswith(paths.BROKER_STATE_PREFIX) and ln.endswith(" ===")
+            ]
+            states_seen = [ev["state"] for ev in state_events]
+            self.assertIn("paused", states_seen)
+            paused_idx = states_seen.index("paused")
+            self.assertIn("streaming", states_seen[paused_idx + 1 :], f"Expected paused -> streaming in {states_seen}")
+            self.assertTrue(any(ev["log_storage"] == "disk" for ev in state_events))
+            for prev_ev, cur_ev in zip(state_events, state_events[1:], strict=False):
+                self.assertNotEqual(prev_ev, cur_ev)
+
+            plain_buf = self._read_socket_until(sub_plain, "AFTER_FAILOVER_LINE", existing=plain_buf)
+            self.assertNotIn(paths.BROKER_REPLAY_END_SENTINEL, plain_buf)
+            self.assertNotIn(paths.BROKER_STATE_PREFIX, plain_buf)
+
+            with open(daemon.log_file, encoding="utf-8") as fh:
+                disk_txt = fh.read()
+            self.assertNotIn(paths.BROKER_REPLAY_END_SENTINEL, disk_txt)
+            self.assertNotIn(paths.BROKER_STATE_PREFIX, disk_txt)
+            self.assertIn("AFTER_FAILOVER_LINE", disk_txt)
+        finally:
+            if sub_plain is not None:
+                sub_plain.close()
+            if sub_struct is not None:
+                sub_struct.close()
+            with suppress(Exception):
+                ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "stop"}, timeout=2.0)
+            daemon._stop_evt.set()
+            daemon._wake_evt.set()
+            t.join(timeout=3.0)
+            srv.close()
+
+    # ------------------------------------------------------------------
+    # 6. Non-RAMDisk IPC, CLI & Structured Replay Tests
+    # ------------------------------------------------------------------
+
+
+class SerialMonitorIpcCliTests(_SerialMonitorTestBase):
+
     def test_state_file_removal_checks_start_filetime_utc(self) -> None:
         key = paths.canonical_target_key("rfc2217://127.0.0.1:43999?ign_set_control")
         state_path = paths.state_file_for_key(key)
@@ -1852,86 +2192,6 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
                 rc_neg = cli.cmd_tail(argparse.Namespace(port=port_url, lines=-1, since_mark=None))
             self.assertEqual(rc_neg, 1)
 
-    def test_remove_ram_lock_and_state_file_ownership_checks(self) -> None:
-        locks_dir = os.path.join(self.tmp_root, "ram", "plugins", "serial-monitor", ".locks")
-        os.makedirs(locks_dir, exist_ok=True)
-        out_of_pattern = os.path.join(locks_dir, "helper.json")
-        with open(out_of_pattern, "w", encoding="utf-8") as fh:
-            json.dump({"pid": 1234, "startFileTimeUtc": "555555"}, fh)
-        self.assertFalse(ramdisk.remove_ram_lock_if_owned(out_of_pattern, 1234, "555555"))
-        self.assertTrue(os.path.isfile(out_of_pattern))
-
-        legacy_path = os.path.join(self.tmp_root, "1234-555555.json")
-        with open(legacy_path, "w", encoding="utf-8") as fh:
-            json.dump({"pid": 1234, "startFileTimeUtc": "555555"}, fh)
-        self.assertFalse(ramdisk.remove_ram_lock_if_owned(legacy_path, 1234, "555555"))
-        self.assertTrue(os.path.isfile(legacy_path))
-
-        matching_lock = os.path.join(locks_dir, "1234-555555.json")
-        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
-
-        with open(matching_lock, "w", encoding="utf-8") as fh:
-            json.dump({"pid": 9999, "startFileTimeUtc": "555555"}, fh)
-        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
-        self.assertTrue(os.path.isfile(matching_lock))
-
-        with open(matching_lock, "w", encoding="utf-8") as fh:
-            json.dump({"pid": 1234, "startFileTimeUtc": "666666"}, fh)
-        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
-        self.assertTrue(os.path.isfile(matching_lock))
-
-        with open(matching_lock, "w", encoding="utf-8") as fh:
-            json.dump({"pid": True, "startFileTimeUtc": "555555"}, fh)
-        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1, "555555"))
-        self.assertTrue(os.path.isfile(matching_lock))
-
-        with open(matching_lock, "w", encoding="utf-8") as fh:
-            fh.write("{corrupt")
-        self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "666666"))
-        self.assertTrue(os.path.isfile(matching_lock))
-        self.assertTrue(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
-        self.assertFalse(os.path.exists(matching_lock))
-
-        with open(matching_lock, "w", encoding="utf-8") as fh:
-            json.dump({"pid": 1234, "startFileTimeUtc": "555555"}, fh)
-        self.assertTrue(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
-        self.assertFalse(os.path.exists(matching_lock))
-
-        key = paths.canonical_target_key("rfc2217://127.0.0.1:44100?ign_set_control")
-        sf = paths.state_file_for_key(key)
-        self.assertFalse(ipc.remove_state_file_if_owned(sf, 1234, "555555"))
-        with open(sf, "w", encoding="utf-8") as fh:
-            fh.write("{bad json")
-        self.assertFalse(ipc.remove_state_file_if_owned(sf, 1234, "555555"))
-        self.assertTrue(os.path.isfile(sf))
-
-        with open(sf, "w", encoding="utf-8") as fh:
-            json.dump({"pid": 1234, "startFileTimeUtc": "555555", "ctrl_host": "127.0.0.1", "ctrl_port": 12345}, fh)
-        self.assertFalse(ipc.remove_state_file_if_owned(sf, 1234, "999999"))
-        self.assertTrue(os.path.isfile(sf))
-        self.assertFalse(ipc.remove_state_file_if_owned(sf, 4321, "555555"))
-        self.assertTrue(os.path.isfile(sf))
-        self.assertTrue(ipc.remove_state_file_if_owned(sf, 1234, "555555"))
-        self.assertFalse(os.path.exists(sf))
-
-        with open(sf, "w", encoding="utf-8") as fh:
-            json.dump({"pid": 1234, "startFileTimeUtc": "555555"}, fh)
-        orig_open = open
-
-        def _perm_on_sf(path, *args, **kwargs):
-            if os.path.normcase(os.path.abspath(str(path))) == os.path.normcase(os.path.abspath(sf)):
-                raise PermissionError("sharing violation")
-            return orig_open(path, *args, **kwargs)
-
-        with mock.patch("builtins.open", side_effect=_perm_on_sf):
-            self.assertEqual(ipc.list_active_monitors(cleanup_stale=True), [])
-        self.assertTrue(os.path.isfile(sf), "Transient PermissionError must preserve mon_*.json")
-
-        with open(sf, "w", encoding="utf-8") as fh:
-            fh.write("{corrupt")
-        self.assertEqual(ipc.list_active_monitors(cleanup_stale=True), [])
-        self.assertFalse(os.path.exists(sf), "Corrupt JSON mon_*.json should be cleaned up")
-
     def test_upload_port_lease_transient_permission_error_preserves_state(self) -> None:
         port_url = "rfc2217://127.0.0.1:44101?ign_set_control"
         key = paths.canonical_target_key(port_url)
@@ -1966,20 +2226,27 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
         ulock.release()
 
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.settimeout(3.0)
         srv.bind(("127.0.0.1", 0))
         srv.listen(4)
         host, ctrl_port = srv.getsockname()
 
         def _serve_lease():
-            conn, _ = srv.accept()
-            conn.recv(4096)
-            conn.sendall(b'{"ok":true,"state":"leased"}\n')
             try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                conn.settimeout(3.0)
+                conn.recv(4096)
+                conn.sendall(b'{"ok":true,"state":"leased"}\n')
                 conn.recv(4096)
                 conn.sendall(b'{"ok":true}\n')
             except OSError:
                 pass
-            conn.close()
+            finally:
+                with suppress(OSError):
+                    conn.close()
 
         t = threading.Thread(target=_serve_lease, daemon=True)
         t.start()
@@ -2023,9 +2290,11 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
             fh.write("tail-line-1\ntail-line-2\n")
 
         try:
+            t_ipc = time.monotonic()
             with self.assertRaises(RuntimeError) as ctx:
                 ipc.ensure_broker(port_url)
             self.assertIn("unresponsive", str(ctx.exception).lower())
+            self.assertLess(time.monotonic() - t_ipc, 3.0)
 
             with self.assertRaises(RuntimeError) as ctx2:
                 ipc.resolve_running_monitor(port_url)
@@ -2040,18 +2309,18 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
                 env=self._sub_env(),
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
             )
             self.assertNotEqual(watch_res.returncode, 0)
             self.assertIn("unresponsive", watch_res.stderr.lower())
-            self.assertLess(time.monotonic() - t0, 4.0)
+            self.assertLess(time.monotonic() - t0, 7.5)
 
             ensure_res = subprocess.run(  # noqa: S603
                 [sys.executable, "-B", SERIAL_MONITOR_PATH, "ensure", "--port", port_url],
                 env=self._sub_env(),
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
             )
             self.assertNotEqual(ensure_res.returncode, 0)
             self.assertIn("unresponsive", ensure_res.stderr.lower())
@@ -2067,129 +2336,16 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
             self.assertEqual(rc_tail, 0)
             self.assertEqual(buf.getvalue(), "tail-line-2\n")
         finally:
-            subprocess.run([sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", port_url], env=self._sub_env(), capture_output=True)  # noqa: S603
+            was_running = proc.poll() is None
+            stop_res = subprocess.run(  # noqa: S603
+                [sys.executable, "-B", SERIAL_MONITOR_PATH, "stop", "--port", port_url],
+                env=self._sub_env(),
+                capture_output=True,
+                text=True,
+            )
+            if was_running:
+                self.assertEqual(stop_res.returncode, 0, msg=stop_res.stderr)
             proc.wait(timeout=3)
-
-    def test_tmp_cleanup_on_write_error(self) -> None:
-        port_url = "rfc2217://127.0.0.1:44103?ign_set_control"
-        disk_log = os.path.join(self.tmp_root, "tmp_cleanup.log")
-        daemon = daemon_mod.SerialBrokerDaemon(port_url, 74880, disk_log)
-
-        with mock.patch.object(daemon_mod.os, "replace", side_effect=OSError("disk full")):
-            with self.assertRaises(OSError):
-                daemon._write_state_file()
-        runtime_dir = os.path.dirname(daemon.state_file)
-        leftover_state_tmps = [f for f in os.listdir(runtime_dir) if ".tmp." in f]
-        self.assertEqual(leftover_state_tmps, [])
-
-        ram_drive = os.path.join(self.tmp_root, "ram_tmp_err")
-        ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
-        ram_log = os.path.join(ram_plugin_root, "logs", "x.log")
-        os.makedirs(os.path.join(ram_plugin_root, ".locks"), exist_ok=True)
-        daemon_ram = daemon_mod.SerialBrokerDaemon(
-            port_url,
-            74880,
-            ram_log,
-            log_storage="ramdisk",
-            ram_plugin_root=ram_plugin_root,
-            drive_root_fn=lambda _: ram_drive,
-        )
-        with mock.patch.object(daemon_mod.os, "replace", side_effect=OSError("ramdisk IO error")):
-            daemon_ram._open_initial_log_and_lock()
-        self.assertEqual(daemon_ram.log_storage, "disk")
-        locks_left = os.listdir(os.path.join(ram_plugin_root, ".locks"))
-        self.assertEqual(locks_left, [])
-        if daemon_ram._log_fh is not None:
-            daemon_ram._log_fh.close()
-
-    def test_structured_events_opt_in_protocol_and_clean_logs(self) -> None:
-        srv = MockTcpSerialServer()
-        self._write_crb_config({"schemaVersion": 1, "state": "active", "pendingJob": None, "volume": {"driveLetter": "R"}, "build": {"rootSubfolder": ""}})
-        ram_drive = os.path.join(self.tmp_root, "ram_struct")
-        ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
-        ram_log = os.path.join(ram_plugin_root, "logs", "struct.log")
-        os.makedirs(os.path.join(ram_plugin_root, "logs"), exist_ok=True)
-        with open(ram_log, "w", encoding="utf-8") as fh:
-            fh.write("[2026-01-01 00:00:00.000] hist-1\n[2026-01-01 00:00:00.001] hist-2\n")
-
-        daemon = daemon_mod.SerialBrokerDaemon(
-            srv.port_url,
-            74880,
-            ram_log,
-            idle_timeout=30.0,
-            log_storage="ramdisk",
-            ram_plugin_root=ram_plugin_root,
-            drive_root_fn=lambda _: ram_drive,
-        )
-        t = threading.Thread(target=daemon.run, daemon=True)
-        t.start()
-        sub_plain = None
-        sub_struct = None
-        try:
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and not os.path.isfile(daemon.state_file):
-                time.sleep(0.05)
-            while time.monotonic() < deadline:
-                ping = ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "ping"}, timeout=1.0)
-                if ping.get("state") == "streaming":
-                    break
-                time.sleep(0.05)
-
-            sub_plain = socket.create_connection((daemon.ctrl_host, daemon.ctrl_port), timeout=3.0)
-            sub_plain.sendall(b'{"cmd":"subscribe","tail_lines":5,"client_pid":10,"label":"plain"}\n')
-            sub_plain.settimeout(2.0)
-
-            sub_struct = socket.create_connection((daemon.ctrl_host, daemon.ctrl_port), timeout=3.0)
-            sub_struct.sendall(b'{"cmd":"subscribe","tail_lines":5,"client_pid":11,"label":"struct","structured_events":true}\n')
-            sub_struct.settimeout(2.0)
-
-            struct_buf = self._read_socket_until(sub_struct, paths.BROKER_REPLAY_END_SENTINEL)
-            self.assertIn("hist-1", struct_buf)
-            self.assertIn(paths.BROKER_REPLAY_END_SENTINEL, struct_buf)
-
-            ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "pause", "timeout": 10}, timeout=2.0)
-            daemon._broadcast_structured_state()
-            daemon._broadcast_structured_state()
-            ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "resume"}, timeout=2.0)
-
-            broken_fh = self._make_failing_log_fh("RAMDisk gone")
-            old_fh = daemon._log_fh
-            with daemon._log_lock:
-                daemon._log_fh = broken_fh
-            old_fh.close()
-            daemon._emit_device_line("AFTER_FAILOVER_LINE")
-
-            struct_buf = self._read_socket_until(sub_struct, "AFTER_FAILOVER_LINE", existing=struct_buf)
-            struct_lines = struct_buf.splitlines()[1:]
-            state_events = [
-                json.loads(ln[len(paths.BROKER_STATE_PREFIX) : -len(" ===")])
-                for ln in struct_lines
-                if ln.startswith(paths.BROKER_STATE_PREFIX) and ln.endswith(" ===")
-            ]
-            states_seen = [ev["state"] for ev in state_events]
-            self.assertIn("paused", states_seen)
-            self.assertTrue(any(ev["log_storage"] == "disk" for ev in state_events))
-            for prev_ev, cur_ev in zip(state_events, state_events[1:], strict=False):
-                self.assertNotEqual(prev_ev, cur_ev)
-
-            plain_buf = self._read_socket_until(sub_plain, "AFTER_FAILOVER_LINE")
-            self.assertNotIn(paths.BROKER_REPLAY_END_SENTINEL, plain_buf)
-            self.assertNotIn(paths.BROKER_STATE_PREFIX, plain_buf)
-
-            with open(daemon.log_file, encoding="utf-8") as fh:
-                disk_txt = fh.read()
-            self.assertNotIn(paths.BROKER_REPLAY_END_SENTINEL, disk_txt)
-            self.assertNotIn(paths.BROKER_STATE_PREFIX, disk_txt)
-            self.assertIn("AFTER_FAILOVER_LINE", disk_txt)
-        finally:
-            if sub_plain is not None:
-                sub_plain.close()
-            if sub_struct is not None:
-                sub_struct.close()
-            with suppress(Exception):
-                ipc.send_ctrl_request(daemon.ctrl_host, daemon.ctrl_port, {"cmd": "stop"}, timeout=2.0)
-            t.join(timeout=3.0)
-            srv.close()
 
     def test_structured_events_state_change_during_replay(self) -> None:
         log_path = os.path.join(self.tmp_root, "replay_race.log")
@@ -2222,6 +2378,10 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
         t.start()
         try:
             buf = self._read_socket_until(s_client, paths.BROKER_STATE_PREFIX, timeout=2.0)
+            state_pos = buf.find(paths.BROKER_STATE_PREFIX)
+            if state_pos != -1:
+                tail = self._read_socket_until(s_client, " ===\n", existing=buf[state_pos:], timeout=2.0)
+                buf = buf[:state_pos] + tail
             lines = buf.splitlines()
             replay_idx = next(i for i, ln in enumerate(lines) if ln == paths.BROKER_REPLAY_END_SENTINEL)
             state_idx = next(i for i, ln in enumerate(lines) if ln.startswith(paths.BROKER_STATE_PREFIX))

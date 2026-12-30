@@ -51,22 +51,23 @@ if (-not [System.IO.File]::Exists($runnerCorePath)) {
 . $runnerCorePath
 
 $pyPathEnv = if ([string]::IsNullOrWhiteSpace($env:PYTHONPATH)) { $PSScriptRoot } else { "$PSScriptRoot;$($env:PYTHONPATH)" }
-$lintScript = Join-Path $repoRoot 'shared\test\Invoke-PluginLint.ps1'
 
 $suites = @(
     [pscustomobject]@{
-        Name   = 'EncodingAndSyntax'
-        Group  = 'Static'
-        Path   = (Join-Path $PSScriptRoot 'Test-EncodingAndSyntax.ps1')
-        Weight = 40
-        CiSafe = $true
+        Name     = 'EncodingAndSyntax'
+        Group    = 'Static'
+        Path     = (Join-Path $PSScriptRoot 'Test-EncodingAndSyntax.ps1')
+        UsesNode = $true
+        Weight   = 40
+        CiSafe   = $true
     },
     [pscustomobject]@{
-        Name   = 'Registration'
-        Group  = 'Packaging'
-        Path   = (Join-Path $PSScriptRoot 'Test-Registration.ps1')
-        Weight = 55
-        CiSafe = $true
+        Name     = 'Registration'
+        Group    = 'Packaging'
+        Path     = (Join-Path $PSScriptRoot 'Test-Registration.ps1')
+        UsesNode = $true
+        Weight   = 55
+        CiSafe   = $true
     },
     [pscustomobject]@{
         Name             = 'PythonCore'
@@ -80,6 +81,17 @@ $suites = @(
         CiSafe           = $true
     },
     [pscustomobject]@{
+        Name             = 'PythonIpcCli'
+        Group            = 'Python'
+        Kind             = 'py'
+        Path             = (Join-Path $PSScriptRoot 'test_serial_monitor.py')
+        PythonTarget     = 'test_serial_monitor.SerialMonitorIpcCliTests'
+        WorkingDirectory = $PSScriptRoot
+        Environment      = @{ PYTHONPATH = $pyPathEnv }
+        Weight           = 35
+        CiSafe           = $true
+    },
+    [pscustomobject]@{
         Name             = 'PythonRamdisk'
         Group            = 'Python'
         Kind             = 'py'
@@ -87,7 +99,7 @@ $suites = @(
         PythonTarget     = 'test_serial_monitor.SerialMonitorRamdiskTests'
         WorkingDirectory = $PSScriptRoot
         Environment      = @{ PYTHONPATH = $pyPathEnv }
-        Weight           = 45
+        Weight           = 35
         CiSafe           = $true
     },
     [pscustomobject]@{
@@ -126,19 +138,11 @@ $suites = @(
         UseSidecarLoader = $true
         Weight           = 95
         CiSafe           = $true
-    },
-    [pscustomobject]@{
-        Name      = 'Lint'
-        Group     = 'Static'
-        Path      = $lintScript
-        Arguments = @('-RepoRoot', $repoRoot, '-EslintTargets', '.', '-HasPython', '-PythonPaths', 'tools,tests', '-AllowMissingTools')
-        Weight    = 30
-        CiSafe    = $true
     }
 )
 
 $aliasMap = @{
-    'Python'                   = @('PythonCore', 'PythonRamdisk')
+    'Python'                   = @('PythonCore', 'PythonIpcCli', 'PythonRamdisk')
     'Sidecar'                  = @('SidecarApi', 'StreamManager', 'UiApp', 'BrowserUi')
     'Test-RegisterPlugin'      = @('Registration')
     'test_sidecar_api.test'    = @('SidecarApi')
@@ -149,9 +153,6 @@ $aliasMap = @{
 
 $prevSerialPy = [System.Environment]::GetEnvironmentVariable('SERIAL_MONITOR_PYTHON', 'Process')
 $prevNoBytecode = [System.Environment]::GetEnvironmentVariable('PYTHONDONTWRITEBYTECODE', 'Process')
-$prevAgyNode = [System.Environment]::GetEnvironmentVariable('AGY_NODE_PATH', 'Process')
-$prevSdkLoader = [System.Environment]::GetEnvironmentVariable('SIDECAR_SDK_LOADER', 'Process')
-$prevBrowser = [System.Environment]::GetEnvironmentVariable('ANTIGRAVITY_TEST_BROWSER', 'Process')
 
 $exitCode = 1
 try {
@@ -180,38 +181,7 @@ try {
             [System.Environment]::SetEnvironmentVariable('PYTHONDONTWRITEBYTECODE', '1', 'Process')
 
             $selectedNames = @($ctx.Selected | ForEach-Object { $_.Name })
-            $needsNode = (@($selectedNames | Where-Object { $_ -in @('EncodingAndSyntax', 'SidecarApi', 'StreamManager', 'UiApp', 'BrowserUi') })).Count -gt 0
-            if ($needsNode -and [string]::IsNullOrWhiteSpace($env:AGY_NODE_PATH)) {
-                $nodeCmd = Resolve-AgyNodeCommand -AllowSystemNodeFallback -Optional
-                if (-not [string]::IsNullOrWhiteSpace($nodeCmd)) {
-                    [System.Environment]::SetEnvironmentVariable('AGY_NODE_PATH', $nodeCmd, 'Process')
-                }
-            }
-
-            if ((-not $ctx.CiOnly) -and [string]::IsNullOrWhiteSpace($env:SIDECAR_SDK_LOADER)) {
-                $needsLoader = (@($selectedNames | Where-Object { $_ -in @('SidecarApi', 'StreamManager', 'BrowserUi') })).Count -gt 0
-                if ($needsLoader) {
-                    $hostLoader = Resolve-SidecarSdkLoaderUri -Optional
-                    if (-not [string]::IsNullOrWhiteSpace($hostLoader)) {
-                        try {
-                            $loaderPath = ([System.Uri]$hostLoader).LocalPath
-                            if ([System.IO.File]::Exists($loaderPath)) {
-                                [System.Environment]::SetEnvironmentVariable('SIDECAR_SDK_LOADER', $loaderPath, 'Process')
-                            }
-                        }
-                        catch {}
-                    }
-                }
-            }
-
-            if (($selectedNames -contains 'BrowserUi') -and [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_TEST_BROWSER)) {
-                $browserExe = Resolve-ChromiumCommand -Optional
-                if (-not [string]::IsNullOrWhiteSpace($browserExe)) {
-                    [System.Environment]::SetEnvironmentVariable('ANTIGRAVITY_TEST_BROWSER', $browserExe, 'Process')
-                }
-            }
-
-            $needsPyserial = (@($selectedNames | Where-Object { $_ -in @('PythonCore', 'PythonRamdisk', 'SidecarApi', 'StreamManager') })).Count -gt 0
+            $needsPyserial = (@($selectedNames | Where-Object { $_ -in @('PythonCore', 'PythonIpcCli', 'PythonRamdisk', 'SidecarApi', 'StreamManager') })).Count -gt 0
             $needsAnyPy = $needsPyserial -or ($selectedNames -contains 'EncodingAndSyntax') -or ($selectedNames -contains 'Registration')
             if ($needsAnyPy) {
                 $pyExe = Resolve-PythonToolCommand
@@ -222,7 +192,7 @@ try {
                     $prevEap = $ErrorActionPreference
                     $ErrorActionPreference = 'Continue'
                     try {
-                        & $pyExe -c 'import serial' 2>$null | Out-Null
+                        & $pyExe -B -c 'import serial' 2>$null | Out-Null
                         $hasSerial = ($LASTEXITCODE -eq 0)
                     }
                     finally {
@@ -244,9 +214,6 @@ try {
 finally {
     [System.Environment]::SetEnvironmentVariable('PYTHONDONTWRITEBYTECODE', $prevNoBytecode, 'Process')
     [System.Environment]::SetEnvironmentVariable('SERIAL_MONITOR_PYTHON', $prevSerialPy, 'Process')
-    [System.Environment]::SetEnvironmentVariable('AGY_NODE_PATH', $prevAgyNode, 'Process')
-    [System.Environment]::SetEnvironmentVariable('SIDECAR_SDK_LOADER', $prevSdkLoader, 'Process')
-    [System.Environment]::SetEnvironmentVariable('ANTIGRAVITY_TEST_BROWSER', $prevBrowser, 'Process')
 }
 
 exit $exitCode

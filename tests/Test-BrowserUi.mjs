@@ -9,12 +9,14 @@ import {
   createEnvGuard,
   launchBrowser,
   resolveChromiumExecutable,
-  runWithFailureArtifacts,
   shouldFailOnMissingBrowser,
 } from '../shared/test/headlessBrowser.mjs';
 import { runOrderedSubtests } from '../shared/test/orderGuard.mjs';
 import { startSidecar } from '../sidecars/monitor/main.mjs';
 import { createStateStore } from '../sidecars/monitor/stateStore.mjs';
+import { readPluginPanelVersion } from './lib/brokerFixture.mjs';
+
+const EXPECTED_PANEL_VERSION = readPluginPanelVersion();
 
 const ZETA_KEY = 'rfc2217://192.168.1.50:3031';
 const ZETA_PORT_URL = 'rfc2217://192.168.1.50:3031?ign_set_control';
@@ -192,15 +194,6 @@ function createFakeStreamManager() {
   };
 }
 
-async function withPage(browser, artifactName, fn) {
-  const page = await browser.newPage();
-  try {
-    return await runWithFailureArtifacts(page, artifactName, () => fn(page));
-  } finally {
-    await page.close();
-  }
-}
-
 async function withIsolatedEspSidecar({ seedTargets = [], seedLines = [], writeBroker = false } = {}, fn) {
   const envGuard = createEnvGuard(['ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_EXECUTABLE_DATA_DIR']);
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'esp-browser-ui-'));
@@ -320,12 +313,12 @@ test('BrowserUi: full Serial Monitor side-pane workflows in Headless Chromium', 
           name: 'empty state, theme & POST auth, target drawer & sort persistence',
           fn: async () => {
             await withIsolatedEspSidecar({}, async ({ baseUrl, token }) => {
-              await withPage(browser, 'esp-browser-ui-targets-sort', async (page) => {
+              await browser.withPage('esp-browser-ui-targets-sort', async (page) => {
                 await page.goto(baseUrl);
                 await page.waitForSelector('#empty-state', { visible: true });
                 assert.equal(await page.getText('#header-badge'), 'Idle');
                 assert.equal(await page.isVisible('#panel-version'), true);
-                assert.equal(await page.getText('#panel-version'), 'v3.0.0');
+                assert.equal(await page.getText('#panel-version'), EXPECTED_PANEL_VERSION);
                 await page.assertNoHorizontalOverflow();
                 await page.setViewport(280, 800);
                 try {
@@ -393,7 +386,7 @@ test('BrowserUi: full Serial Monitor side-pane workflows in Headless Chromium', 
             await withIsolatedEspSidecar(
               { seedTargets: [ZETA_SEED, COM4_SEED], writeBroker: true },
               async ({ baseUrl, streamManager, mockBrokerStateFile }) => {
-                await withPage(browser, 'esp-browser-ui-pin-unread', async (page) => {
+                await browser.withPage('esp-browser-ui-pin-unread', async (page) => {
                   await page.goto(baseUrl);
                   await page.waitForSelector(ZETA_CHIP, { visible: true });
                   await page.click(ZETA_CHIP);
@@ -442,7 +435,7 @@ test('BrowserUi: full Serial Monitor side-pane workflows in Headless Chromium', 
             await withIsolatedEspSidecar(
               { seedTargets: [ZETA_SEED, COM4_SEED], writeBroker: false },
               async ({ baseUrl, streamManager, writeMockBroker }) => {
-                await withPage(browser, 'esp-browser-ui-stream-lifecycle', async (page) => {
+                await browser.withPage('esp-browser-ui-stream-lifecycle', async (page) => {
                   await page.goto(baseUrl);
                   await page.waitForSelector(COM4_CHIP, { visible: true });
                   await page.click(COM4_CHIP);
@@ -503,7 +496,7 @@ test('BrowserUi: full Serial Monitor side-pane workflows in Headless Chromium', 
             await withIsolatedEspSidecar(
               { seedTargets: [ZETA_SEED], writeBroker: true },
               async ({ baseUrl, streamManager, mockBrokerStateFile }) => {
-                await withPage(browser, 'esp-browser-ui-controls-stop', async (page) => {
+                await browser.withPage('esp-browser-ui-controls-stop', async (page) => {
                   await page.goto(baseUrl);
                   await page.waitForSelector(ZETA_CHIP, { visible: true });
                   await page.click(ZETA_CHIP);
