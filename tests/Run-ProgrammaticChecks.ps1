@@ -167,6 +167,7 @@ $aliasMap = @{
 }
 
 $prevSerialPy = [System.Environment]::GetEnvironmentVariable('SERIAL_MONITOR_PYTHON', 'Process')
+$prevAgyPy = [System.Environment]::GetEnvironmentVariable('AGY_PYTHON_PATH', 'Process')
 $prevNoBytecode = [System.Environment]::GetEnvironmentVariable('PYTHONDONTWRITEBYTECODE', 'Process')
 
 $exitCode = 1
@@ -200,7 +201,26 @@ try {
             $needsPyserial = (@($selectedNames | Where-Object { $_ -in @('PythonCore', 'PythonIpcCli', 'PythonRamdisk', 'SidecarApi', 'StreamManager') })).Count -gt 0
             $needsAnyPy = $needsPyserial -or ($selectedNames -contains 'EncodingAndSyntax') -or ($selectedNames -contains 'Registration')
             if ($needsAnyPy) {
-                $pyExe = Resolve-PythonToolCommand
+                $pioCandidates = New-Object System.Collections.Generic.List[string]
+                if (-not [string]::IsNullOrWhiteSpace($env:PLATFORMIO_CORE_DIR)) {
+                    $pioCandidates.Add((Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\python.exe'))
+                }
+                if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+                    $pioCandidates.Add((Join-Path $env:USERPROFILE '.platformio\penv\Scripts\python.exe'))
+                    $pioCandidates.Add((Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\versions\platformio\Scripts\python.exe'))
+                    $pioCandidates.Add((Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\platformio\Scripts\python.exe'))
+                    $pioCandidates.Add((Join-Path $env:USERPROFILE 'pipx\venvs\platformio\Scripts\python.exe'))
+                }
+                if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+                    $pioCandidates.Add((Join-Path $env:APPDATA 'uv\tools\platformio\Scripts\python.exe'))
+                }
+                $pioCandidateArr = [string[]]@($pioCandidates.ToArray())
+
+                $pyExe = Resolve-PythonToolCommand -ExtraEnvVars @('SERIAL_MONITOR_PYTHON') -ExtraCandidates $pioCandidateArr -RequireModule 'serial' -Optional
+                if ($null -eq $pyExe) {
+                    $pyExe = Resolve-PythonToolCommand -ExtraEnvVars @('SERIAL_MONITOR_PYTHON') -ExtraCandidates $pioCandidateArr
+                }
+                [System.Environment]::SetEnvironmentVariable('AGY_PYTHON_PATH', $pyExe, 'Process')
                 if ([string]::IsNullOrWhiteSpace($env:SERIAL_MONITOR_PYTHON)) {
                     [System.Environment]::SetEnvironmentVariable('SERIAL_MONITOR_PYTHON', $pyExe, 'Process')
                 }
@@ -229,6 +249,7 @@ try {
 }
 finally {
     [System.Environment]::SetEnvironmentVariable('PYTHONDONTWRITEBYTECODE', $prevNoBytecode, 'Process')
+    [System.Environment]::SetEnvironmentVariable('AGY_PYTHON_PATH', $prevAgyPy, 'Process')
     [System.Environment]::SetEnvironmentVariable('SERIAL_MONITOR_PYTHON', $prevSerialPy, 'Process')
 }
 

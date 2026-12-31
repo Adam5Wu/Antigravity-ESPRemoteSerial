@@ -127,6 +127,8 @@ try {
         }
 
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $copyDir 'scripts'))) 'Copy mode must not ship scripts/'
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir 'SLoC.md'))) 'Copy mode must not ship SLoC.md'
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir 'sloc.config.json'))) 'Copy mode must not ship sloc.config.json'
 
         # Verify relative Markdown links resolve inside the copy-mode bundle
         $docsCheckScript = Join-Path $repoRoot 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1'
@@ -432,6 +434,8 @@ try {
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir 'shared\test'))) 'Release zip must not contain shared\test'
         Assert-True (-not [System.IO.File]::Exists((Join-Path $unpackedDir 'shared\ps\TestRamScratch.ps1'))) 'Release zip must not contain shared\ps\TestRamScratch.ps1'
         Assert-True (-not [System.IO.File]::Exists((Join-Path $unpackedDir 'TODO.md'))) 'Release zip must not contain TODO.md'
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $unpackedDir 'SLoC.md'))) 'Release zip must not contain SLoC.md'
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $unpackedDir 'sloc.config.json'))) 'Release zip must not contain sloc.config.json'
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir 'tests'))) 'Release zip must not contain tests/'
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $unpackedDir 'scripts'))) 'Release zip must not contain scripts/'
         $unpackedPanelPngs = @(Get-ChildItem -LiteralPath (Join-Path $unpackedDir 'assets') -Filter 'panel-*.png' -File -ErrorAction SilentlyContinue)
@@ -449,6 +453,8 @@ try {
         Assert-Equal $pycStandalone.Count 0 'Standalone installed bundle must contain zero __pycache__ or *.pyc files'
 
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $standaloneDest 'scripts'))) 'Standalone bundle must not contain scripts/'
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $standaloneDest 'SLoC.md'))) 'Standalone bundle must not contain SLoC.md'
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $standaloneDest 'sloc.config.json'))) 'Standalone bundle must not contain sloc.config.json'
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $standaloneDest 'shared\test'))) 'Standalone bundle must not contain shared\test'
         Assert-True (-not [System.IO.File]::Exists((Join-Path $standaloneDest 'shared\ps\TestRamScratch.ps1'))) 'Standalone bundle must not contain shared\ps\TestRamScratch.ps1'
         Assert-True ([System.IO.File]::Exists((Join-Path $standaloneDest 'shared\js\sidecarBootstrap.mjs'))) 'Standalone bundle missing shared/js/sidecarBootstrap.mjs'
@@ -464,7 +470,20 @@ try {
         & $docsCheckScript -RepoRoot $standaloneDest -CheckRelativeLinksOnly -Quiet
         Assert-Equal $LASTEXITCODE 0 'Standalone installed bundle failed relative link check'
 
-        $pyExe = Resolve-PythonToolCommand -Optional
+        $pioCandidates = New-Object System.Collections.Generic.List[string]
+        if (-not [string]::IsNullOrWhiteSpace($env:PLATFORMIO_CORE_DIR)) {
+            $pioCandidates.Add((Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\python.exe'))
+        }
+        if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+            $pioCandidates.Add((Join-Path $env:USERPROFILE '.platformio\penv\Scripts\python.exe'))
+            $pioCandidates.Add((Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\versions\platformio\Scripts\python.exe'))
+            $pioCandidates.Add((Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\platformio\Scripts\python.exe'))
+            $pioCandidates.Add((Join-Path $env:USERPROFILE 'pipx\venvs\platformio\Scripts\python.exe'))
+        }
+        if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+            $pioCandidates.Add((Join-Path $env:APPDATA 'uv\tools\platformio\Scripts\python.exe'))
+        }
+        $pyExe = Resolve-PythonToolCommand -ExtraEnvVars @('SERIAL_MONITOR_PYTHON') -ExtraCandidates ([string[]]@($pioCandidates.ToArray())) -Optional
         if ($null -ne $pyExe) {
             $probeOut = & $pyExe -B (Join-Path $standaloneDest 'tools\serial_monitor.py') '_probe-pid' $PID
             Assert-Equal $LASTEXITCODE 0 'Standalone installed tools/serial_monitor.py _probe-pid must exit 0'

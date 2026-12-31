@@ -1,0 +1,27 @@
+{
+  "repoName": "Antigravity-ESPRemoteSerial",
+  "includeShared": false,
+  "testPatterns": ["tests/**", "scripts/screenshots/**"],
+  "features": [
+    {
+      "name": "Python Serial Broker, CLI & RFC2217 Flasher",
+      "implementation": ["tools/*.py", "tools/_serial_monitor/*.py"],
+      "tests": ["tests/test_serial_monitor.py"]
+    },
+    {
+      "name": "Node.js Sidecar Monitor & Stream Manager",
+      "implementation": ["sidecars/monitor/*.mjs"],
+      "tests": ["tests/Test-SidecarApi.mjs", "tests/Test-StreamManager.mjs", "tests/lib/brokerFixture.mjs"]
+    },
+    {
+      "name": "Sidecar Web UI & Screenshots",
+      "implementation": ["sidecars/monitor/app.js", "sidecars/monitor/index.html", "sidecars/monitor/styles.css", "sidecars/monitor/ui/*.js"],
+      "tests": ["tests/Test-UiApp.mjs", "tests/Test-BrowserUi.mjs", "tests/lib/app_harness.mjs", "scripts/screenshots/capture-screenshots.mjs"]
+    },
+    {
+      "name": "Registration, Lint, CI & Test Orchestration",
+      "implementation": ["Register-Plugin.ps1", "eslint.config.mjs", ".github/workflows/*.yml"],
+      "tests": ["tests/Run-ProgrammaticChecks.ps1", "tests/Test-Registration.ps1", "tests/Test-EncodingAndSyntax.ps1"]
+    }
+  ]
+}

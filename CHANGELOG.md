@@ -37,6 +37,7 @@ Major v3.0.0 ecosystem alignment integrating shared plugin infrastructure, stric
   - Added `-AlwaysClean` parameter forwarding in `tests/Run-ProgrammaticChecks.ps1` to `Invoke-AgyTestSuiteMatrix`.
   - Updated `Register-Plugin.ps1` to use `Sync-PluginBundleFiles` (including automatic optional-file pruning) and `Write-RegisteredSidecarManifest`, bundle required `shared/` runtime files (including `fsAtomic.mjs`, `sidecarClient.js`, and `themeSync.js`) and `LICENSE`, exclude dev screenshots, and prune stale Python bytecode caches.
   - Harmonized JS/PowerShell test names (`Test-*.mjs`, `tests/lib/`, `Test-Registration.ps1`), retired `mock_sidecar.mjs` in favor of `shared/test/mockSidecarLoader.mjs`, and adopted `shared/test/TestRunnerCore.ps1` (persistent PowerShell worker pool + CPU/SMT-aware `Resolve-AgyTestMaxWorkers`) and `shared/test/Invoke-RepoEncodingAndDocsCheck.ps1`.
+  - Externalized repository SLoC tracking into a root configuration file (`sloc.config.json`), configured PlatformIO Python discovery hints locally in the programmatic test runner and registration tests, and verified that SLoC documentation and configuration files are excluded from copied and packaged plugin bundles.
 
 ### Fixed
 - Fixed empty-key `ctrl.disarm()` timer leak in `sidecars/monitor/ui/armControls.js` by checking `ctrl.armed`.
