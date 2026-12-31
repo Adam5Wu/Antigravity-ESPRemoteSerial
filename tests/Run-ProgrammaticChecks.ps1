@@ -23,6 +23,9 @@ param(
     [switch]$NoRamTemp,
 
     [Parameter(Mandatory = $false)]
+    [switch]$AlwaysClean,
+
+    [Parameter(Mandatory = $false)]
     [string]$JsonReport = '',
 
     [Parameter(Mandatory = $false)]
@@ -180,6 +183,7 @@ try {
         -OrderSeed $OrderSeed `
         -SeedExplicit:($PSBoundParameters.ContainsKey('OrderSeed')) `
         -NoRamTemp:$NoRamTemp `
+        -AlwaysClean:$AlwaysClean `
         -JsonReport $JsonReport `
         -QuietPass:$QuietPass `
         -CiOnly:$CiOnly `
