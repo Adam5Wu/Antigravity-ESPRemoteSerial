@@ -15,7 +15,7 @@ Measured directly from repository source, test, and documentation files via shar
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | Implementation | 29 | 8405 | 8223 | — | — |
 | Tests | 11 | 7374 | 7251 | — | — |
-| Documentation | 7 | — | — | 500 | 5165 |
+| Documentation | 7 | — | — | 500 | 5171 |
 
 ## Per-Feature Breakdown
 
