@@ -57,9 +57,3 @@ Both the Node sidecar (`sidecars/monitor/paths.mjs`) and the Python CLI (`tools/
   - Transport, theme, toast, and two-click confirmation controls import `apiFetch`, `apiPostJson`, `observeThemeScheme`, `createToastController`, and `createTwoClickButtonManager` directly from shared UI helpers (`sidecarClient.js`, `themeSync.js`, `toast.js`, `twoClickArm.js`).
   - Deterministic client-side sorter (`ui/sort.js`) handles IPv4 octet ordering, natural host collation, and nicknames.
   - Log viewport (`ui/logView.js`) and header/drawer renderer (`ui/render.js`) manage bounded log buffers, incremental filter counters, pinned unread badges, and configuration forms, coordinated by `app.js` without periodic background polling while attached.
-
----
-
-## Verification Architecture
-
-`tests/Run-ProgrammaticChecks.ps1` delegates parallel orchestration to `TestRunnerCore.ps1` (persistent PowerShell worker pool for `.ps1` suites plus bounded parallel Node/Python workers) alongside shared RAMDisk scratch (`TestRamScratch.ps1`) and encoding/docs checks (`Invoke-RepoEncodingAndDocsCheck.ps1`), enforcing slowest-first budgets. Both `BrowserUi` (headless Chromium CDP) and the Python/Node suites support deterministic `-Order` (`shuffle`, `reverse`, `canonical`), `-OrderSeed`, and `-NoRamTemp` flags, while `-CiOnly` is reserved for GitHub Actions CI.

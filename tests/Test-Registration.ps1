@@ -131,6 +131,7 @@ try {
         }
 
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $copyDir 'scripts'))) 'Copy mode must not ship scripts/'
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir 'DEVELOPMENT.md'))) 'Copy mode must not ship DEVELOPMENT.md'
         Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir 'SLoC.md'))) 'Copy mode must not ship SLoC.md'
         Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir 'sloc.config.json'))) 'Copy mode must not ship sloc.config.json'
 

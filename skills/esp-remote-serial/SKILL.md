@@ -7,7 +7,7 @@ description: Cooperative remote serial flashing (hub4com / RFC2217) and live mul
 
 Provides high-speed ESP8266 serial flashing over hub4com (`com2tcp-rfc2217`), a cooperative multi-client serial monitor broker (`serial_monitor.py`), and the **Serial Monitor** Auxiliary Side Pane for Google Antigravity on Windows.
 
-> For protocol internals, security boundaries, and full install/testing reference, see [Architecture](../../docs/ARCHITECTURE.md), [Security](../../docs/SECURITY.md), and [README](../../README.md).
+> For protocol internals, security boundaries, and full install reference, see [Architecture](../../docs/ARCHITECTURE.md), [Security](../../docs/SECURITY.md), and [README](../../README.md).
 
 ---
 
