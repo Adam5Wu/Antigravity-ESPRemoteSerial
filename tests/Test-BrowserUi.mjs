@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+import { readSidecarVersion } from '../shared/js/sidecarBootstrap.mjs';
 import {
   createEnvGuard,
   launchBrowser,
@@ -14,9 +14,14 @@ import {
 import { runOrderedSubtests } from '../shared/test/orderGuard.mjs';
 import { startSidecar } from '../sidecars/monitor/main.mjs';
 import { createStateStore } from '../sidecars/monitor/stateStore.mjs';
-import { readPluginPanelVersion } from './lib/brokerFixture.mjs';
+import {
+  REPO_ROOT,
+  createFakeStreamManager,
+  startMockBrokerServers,
+} from './lib/brokerFixture.mjs';
 
-const EXPECTED_PANEL_VERSION = readPluginPanelVersion();
+const EXPECTED_PANEL_VERSION = readSidecarVersion(path.join(REPO_ROOT, 'sidecars', 'monitor'));
+assert.match(EXPECTED_PANEL_VERSION, /^v\d+\.\d+\.\d+/);
 
 const ZETA_KEY = 'rfc2217://192.168.1.50:3031';
 const ZETA_PORT_URL = 'rfc2217://192.168.1.50:3031?ign_set_control';
@@ -25,174 +30,6 @@ const ZETA_CHIP = `#target-strip .target-chip[data-target-key="${ZETA_KEY}"]`;
 const COM4_CHIP = `#target-strip .target-chip[data-target-key="${COM4_KEY}"]`;
 const ZETA_SEED = { host: '192.168.1.50', port: 3031, baud: 128000, nickname: 'Zeta Node' };
 const COM4_SEED = { host: 'COM4', baud: 74880, nickname: 'Alpha Bench' };
-
-function createFakeStreamManager() {
-  let seq = 0;
-  let stateSeq = 1;
-  let sessionId = 'sess-browser-1';
-  let brokerState = 'streaming';
-  let brokerBaud = 74880;
-  let logStorage = 'ramdisk';
-  let leaseHolder = null;
-  let attachedKey = null;
-  let lines = [];
-  const pinnedKeys = new Set();
-  const unreadCounts = new Map();
-  const actions = [];
-  const waiters = new Set();
-
-  const notify = () => {
-    stateSeq += 1;
-    for (const wake of [...waiters]) {
-      waiters.delete(wake);
-      wake();
-    }
-  };
-
-  const makeBroker = () => ({
-    pid: 4242,
-    state: brokerState,
-    unresponsive: brokerState === 'unresponsive',
-    baud: brokerBaud,
-    watcherCount: attachedKey ? 1 : 0,
-    watchers: attachedKey ? [{ pid: process.pid, label: 'UI' }] : [],
-    leaseHolder,
-    linesLogged: lines.length,
-    bytesRx: lines.reduce((sum, l) => sum + (l.text?.length || 0), 0),
-    logFile: 'C:\\Temp\\esp-test.log',
-    logStorage,
-  });
-
-  const makeSnapshot = (targetKey, sinceSeq = 0) => ({
-    targetKey,
-    sessionId,
-    streamState: brokerState === 'stopped' ? 'stopped' : 'attached',
-    seq,
-    stateSeq,
-    truncated: false,
-    broker: brokerState === 'stopped' ? null : makeBroker(),
-    lines: lines.filter((l) => l.seq > sinceSeq),
-  });
-
-  return {
-    actions,
-    pinnedKeys,
-    unreadCounts,
-    getBrokerSummary() {
-      return {
-        state: brokerState,
-        baud: brokerBaud,
-        watcher_count: attachedKey ? 1 : 0,
-        lines_logged: lines.length,
-        bytes_rx: lines.reduce((sum, l) => sum + (l.text?.length || 0), 0),
-        log_file: 'C:\\Temp\\esp-test.log',
-        log_storage: logStorage,
-        lease_holder: leaseHolder,
-      };
-    },
-    setUnreadCount(key, count) {
-      unreadCounts.set(key, count);
-      notify();
-    },
-    pushLine(text, kind = 'device') {
-      seq += 1;
-      lines.push({ seq, ts: '07:00:01.000', kind, text });
-      notify();
-    },
-    setBrokerState(nextState, nextStorage = logStorage, nextLeaseHolder = null) {
-      brokerState = nextState;
-      logStorage = nextStorage;
-      leaseHolder = nextLeaseHolder;
-      notify();
-    },
-    touchClientPresence() {},
-    syncActiveBrokers() {},
-    syncClientReadBaselines() {},
-    getAttachedTargetKeys() {
-      return new Set(attachedKey ? [attachedKey] : []);
-    },
-    getClientTargetStatus(key) {
-      return {
-        attached: key === attachedKey,
-        pinned: pinnedKeys.has(key),
-        unreadCount: unreadCounts.get(key) || 0,
-      };
-    },
-    async connect({ targetKey, baud }) {
-      const prevUnread = unreadCounts.get(targetKey) || 0;
-      unreadCounts.set(targetKey, 0);
-      attachedKey = targetKey;
-      brokerState = 'streaming';
-      if (baud) brokerBaud = Number(baud);
-      sessionId = `sess-${targetKey}`;
-      if (lines.length === 0) {
-        seq = 1;
-        lines = [{ seq: 1, ts: '07:00:00.100', kind: 'device', text: 'I (100) boot: ESP8266 starting' }];
-      }
-      notify();
-      return { ...makeSnapshot(targetKey, 0), unreadCount: prevUnread };
-    },
-    async setPin({ targetKey, pinned }) {
-      if (pinned) pinnedKeys.add(targetKey);
-      else pinnedKeys.delete(targetKey);
-      notify();
-      return {
-        pinned: Boolean(pinned),
-        attached: targetKey === attachedKey,
-        snapshot: targetKey === attachedKey ? makeSnapshot(targetKey, 0) : null,
-      };
-    },
-    async detachClient(targetKey) {
-      if (attachedKey === targetKey) attachedKey = null;
-      notify();
-    },
-    markClientSeen() {},
-    async snapshotActiveViewCursors() {},
-    detachClientEverywhere() {
-      attachedKey = null;
-      notify();
-    },
-    async poll({ targetKey, sinceSeq = 0, sinceStateSeq = 0, waitMs = 1000 }) {
-      if (sinceSeq >= seq && sinceStateSeq >= stateSeq && waitMs > 0) {
-        await new Promise((resolve) => {
-          const timer = setTimeout(() => {
-            waiters.delete(finish);
-            resolve();
-          }, Math.min(waitMs, 1500));
-          const finish = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-          waiters.add(finish);
-        });
-      }
-      return makeSnapshot(targetKey, sinceSeq);
-    },
-    async executeAction(targetKey, action, data) {
-      actions.push({ targetKey, action, label: data?.label || '' });
-      if (action === 'pause') brokerState = 'paused';
-      else if (action === 'resume') brokerState = 'streaming';
-      else if (action === 'stop') {
-        brokerState = 'stopped';
-        attachedKey = null;
-      } else if (action === 'mark') {
-        seq += 1;
-        lines.push({ seq, ts: '07:00:02.000', kind: 'mark', text: `MARK: ${data?.label || 'checkpoint'}` });
-      } else if (action === 'reboot') {
-        seq += 1;
-        lines.push({ seq, ts: '07:00:03.000', kind: 'device', text: 'I (12) boot: RTS reboot ready' });
-      }
-      notify();
-      return { ok: true, action };
-    },
-    closeAll() {
-      for (const wake of [...waiters]) {
-        waiters.delete(wake);
-        wake();
-      }
-    },
-  };
-}
 
 async function withIsolatedEspSidecar({ seedTargets = [], seedLines = [], writeBroker = false } = {}, fn) {
   const envGuard = createEnvGuard(['ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_EXECUTABLE_DATA_DIR']);
@@ -223,49 +60,26 @@ async function withIsolatedEspSidecar({ seedTargets = [], seedLines = [], writeB
 
   const runtimeDir = path.join(appDataDir, 'sidecar_data', 'serial-monitor', 'monitor', 'data', 'runtime');
   fs.mkdirSync(runtimeDir, { recursive: true });
-  const mockBrokerStateFile = path.join(runtimeDir, 'mon_zeta.json');
 
-  const brokerSockets = new Set();
-  const mockBrokerServer = net.createServer((socket) => {
-    brokerSockets.add(socket);
-    socket.on('close', () => brokerSockets.delete(socket));
-    socket.on('error', () => {});
-    let buf = '';
-    socket.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
-      if (buf.includes('\n')) {
-        socket.end(
-          JSON.stringify({
-            ok: true,
-            pid: process.pid,
-            target_key: ZETA_KEY,
-            port_url: ZETA_PORT_URL,
-            ...streamManager.getBrokerSummary(),
-          }) + '\n',
-        );
-      }
-    });
-  });
-  await new Promise((resolve) => mockBrokerServer.listen(0, '127.0.0.1', resolve));
-  const mockBrokerPort = mockBrokerServer.address().port;
-
-  const writeMockBroker = () => {
-    fs.writeFileSync(
-      mockBrokerStateFile,
-      JSON.stringify({
+  const mockBrokers = await startMockBrokerServers({
+    runtimeDir,
+    writeOnStart: writeBroker,
+    brokers: [
+      {
+        stateFileName: 'mon_zeta.json',
         pid: process.pid,
-        ctrl_host: '127.0.0.1',
-        ctrl_port: mockBrokerPort,
-        target_key: ZETA_KEY,
-        port_url: ZETA_PORT_URL,
-      }),
-      'utf8',
-    );
-  };
-
-  if (writeBroker) {
-    writeMockBroker();
-  }
+        targetKey: ZETA_KEY,
+        portUrl: ZETA_PORT_URL,
+        getPayload: () => ({
+          ok: true,
+          pid: process.pid,
+          target_key: ZETA_KEY,
+          port_url: ZETA_PORT_URL,
+          ...streamManager.getBrokerSummary(),
+        }),
+      },
+    ],
+  });
 
   const sidecar = await startSidecar({ webPort: 0, uiToken: token, stateStore, streamManager });
   const baseUrl = `http://127.0.0.1:${sidecar.webPort}/?token=${encodeURIComponent(token)}`;
@@ -279,15 +93,12 @@ async function withIsolatedEspSidecar({ seedTargets = [], seedLines = [], writeB
       stateStore,
       streamManager,
       sidecar,
-      mockBrokerStateFile,
-      writeMockBroker,
+      mockBrokerStateFile: mockBrokers.stateFiles[0],
+      writeMockBroker: mockBrokers.writeStateFiles,
     });
   } finally {
     await sidecar.close();
-    for (const sock of brokerSockets) {
-      sock.destroy();
-    }
-    await new Promise((resolve) => mockBrokerServer.close(() => resolve()));
+    await mockBrokers.close();
     fs.rmSync(tempRoot, { recursive: true, force: true });
     envGuard.restore();
   }

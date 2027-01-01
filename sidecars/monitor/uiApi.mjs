@@ -2,15 +2,8 @@
  * Sidecar HTTP route handlers, static UI serving with `?v=<mtimeMs>`, and merged target payload builder.
  */
 
-import { readFileSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { buildClassicUiBundle } from '../../shared/js/classicUiBundle.mjs';
-import {
-  injectSidecarVersion,
-  jsonError,
-  readSidecarVersion,
-  registerClassicUiRoutes,
-} from '../../shared/js/sidecarBootstrap.mjs';
+import { resolve } from 'node:path';
+import { jsonError, registerClassicUiRoutes } from '../../shared/js/sidecarBootstrap.mjs';
 import { indexActiveBrokersByKey, listActiveBrokers } from './brokerIpc.mjs';
 import { serializeBrokerInfo } from './session.mjs';
 import {
@@ -22,53 +15,6 @@ import {
   normalizeTargetInput,
   parseValidBaud,
 } from './targets.mjs';
-
-const BOOT_ASSET_VERSION = Date.now().toString(36);
-
-class FallbackResponse {
-  constructor(body, { contentType = 'text/plain', status = 200, headers } = {}) {
-    this.body = body;
-    this.contentType = contentType;
-    this.status = status;
-    this.headers = headers;
-  }
-}
-
-function getAssetVersion(webRoot, filename, sharedUiDir = null) {
-  let primaryVer;
-  try {
-    primaryVer = Math.trunc(statSync(join(webRoot, filename)).mtimeMs).toString(36);
-  } catch {
-    return BOOT_ASSET_VERSION;
-  }
-  if (filename === 'styles.css' && sharedUiDir) {
-    try {
-      const tokensMtime = Math.trunc(statSync(join(sharedUiDir, 'themeTokens.css')).mtimeMs).toString(36);
-      return `${primaryVer}-${tokensMtime}`;
-    } catch {
-      return primaryVer;
-    }
-  }
-  return primaryVer;
-}
-
-export function renderIndexHtml(webRoot, appVersion = null, panelVersion = null) {
-  const sharedUiDir = resolve(webRoot, '..', '..', 'shared', 'ui');
-  const resolvedVersion =
-    appVersion ??
-    buildClassicUiBundle({
-      entryPath: join(webRoot, 'app.js'),
-      allowedRoots: [webRoot, sharedUiDir],
-    }).hash;
-  const resolvedPanelVersion = panelVersion ?? readSidecarVersion(webRoot);
-  const html = readFileSync(join(webRoot, 'index.html'), 'utf-8');
-  return injectSidecarVersion(
-    html
-      .replace('href="/styles.css"', () => `href="/styles.css?v=${getAssetVersion(webRoot, 'styles.css', sharedUiDir)}"`)
-      .replace('src="/app.js"', () => `src="/app.js?v=${resolvedVersion}"`),
-    resolvedPanelVersion
-  );
-}
 
 export async function buildMergedTargets({ stateStore, streamManager, clientId = null, activeBrokers = null }) {
   const persisted = stateStore.load();
@@ -116,12 +62,14 @@ export async function buildMergedTargets({ stateStore, streamManager, clientId =
   return items;
 }
 
-export function registerUiApi(app, { webRoot, stateStore, streamManager, Response: ResponseCtor = FallbackResponse }) {
+export function registerUiApi(app, { webRoot, stateStore, streamManager, Response: ResponseCtor }) {
+  if (typeof ResponseCtor !== 'function') {
+    throw new TypeError('registerUiApi requires a Response constructor.');
+  }
   registerClassicUiRoutes(app, {
     webRoot,
     sharedUiDir: resolve(webRoot, '..', '..', 'shared', 'ui'),
     ResponseCtor,
-    bootAssetVersion: BOOT_ASSET_VERSION,
   });
 
   app.api(

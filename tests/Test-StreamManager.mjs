@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
@@ -18,11 +18,10 @@ import {
 import { BrokerStreamManager } from '../sidecars/monitor/streamManager.mjs';
 import { canonicalTargetKey } from '../sidecars/monitor/targets.mjs';
 import {
-  PY_FILETIME_SNIPPET,
   SERIAL_MONITOR_PY,
-  TOOLS_DIR,
   createTempEnv,
   queryPidFiletime,
+  spawnStallingBrokerHelper,
 } from './lib/brokerFixture.mjs';
 
 registerOrderedTests(
@@ -85,39 +84,6 @@ registerOrderedTests(
   const key = canonicalTargetKey(portUrl);
   const runtimeDir = join(appData, 'sidecar_data', 'serial-monitor', 'monitor', 'data', 'runtime');
   mkdirSync(runtimeDir, { recursive: true });
-  const statePath = join(runtimeDir, 'mon_deadbeef00000004.json');
-
-  const helperScript = `
-import json, os, socket, sys, time
-sys.path.insert(0, sys.argv[1])
-${PY_FILETIME_SNIPPET}
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.bind(("127.0.0.1", 0))
-s.listen(4)
-h, p = s.getsockname()
-ft = get_process_start_filetime_utc(None)
-with open(sys.argv[4], "w", encoding="utf-8") as fh:
-    json.dump({
-        "pid": os.getpid(),
-        "startFileTimeUtc": ft,
-        "target_key": sys.argv[2],
-        "port_url": sys.argv[3],
-        "baud": 74880,
-        "ctrl_host": h,
-        "ctrl_port": p,
-        "log_storage": "disk",
-    }, fh)
-print("READY", flush=True)
-while True:
-    c, _ = s.accept()
-    time.sleep(20)
-`;
-
-  const child = spawn(py, ['-B', '-c', helperScript, TOOLS_DIR, key, portUrl, statePath], {
-    env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData },
-    windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
 
   // Responsive mock control server for table-driven actions
   const receivedCmds = [];
@@ -146,6 +112,7 @@ while True:
   const ctrlPort = ctrlSrv.address().port;
 
   const mgr = new BrokerStreamManager();
+  let stallHelper = null;
 
   try {
     process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
@@ -182,15 +149,15 @@ while True:
     assert.equal(nonPing[3].reset, true);
 
     // 2. Unresponsive broker rejects non-stop actions and tests stop fallback
-    await new Promise((resolveReady, rejectReady) => {
-      let buf = '';
-      child.stdout.on('data', (d) => {
-        buf += d.toString('utf-8');
-        if (buf.includes('READY')) resolveReady();
-      });
-      child.on('exit', (code) => rejectReady(new Error(`Helper exited prematurely (${code})`)));
-      setTimeout(() => rejectReady(new Error('Helper start timeout')), 5000);
+    stallHelper = await spawnStallingBrokerHelper({
+      py,
+      appData,
+      runtimeDir,
+      stateFileName: 'mon_deadbeef00000004.json',
+      targetKey: key,
+      portUrl,
     });
+    const statePath = stallHelper.statePath;
 
     await assert.rejects(() => mgr.executeAction(key, 'reboot'), /unresponsive/i);
 
@@ -212,7 +179,7 @@ while True:
     assert.equal(res.fallback, true);
   } finally {
     mgr.closeAll();
-    if (child.exitCode === null) child.kill();
+    stallHelper?.stop();
     for (const s of ctrlSockets) s.destroy();
     await new Promise((r) => ctrlSrv.close(r));
     envGuard.restore();
@@ -725,39 +692,6 @@ while True:
   const key = canonicalTargetKey(portUrl);
   const runtimeDir = join(appData, 'sidecar_data', 'serial-monitor', 'monitor', 'data', 'runtime');
   mkdirSync(runtimeDir, { recursive: true });
-  const statePath = join(runtimeDir, 'mon_unresp_guard.json');
-
-  const helperScript = `
-import json, os, socket, sys, time
-sys.path.insert(0, sys.argv[1])
-${PY_FILETIME_SNIPPET}
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.bind(("127.0.0.1", 0))
-s.listen(4)
-h, p = s.getsockname()
-ft = get_process_start_filetime_utc(None)
-with open(sys.argv[4], "w", encoding="utf-8") as fh:
-    json.dump({
-        "pid": os.getpid(),
-        "startFileTimeUtc": ft,
-        "target_key": sys.argv[2],
-        "port_url": sys.argv[3],
-        "baud": 74880,
-        "ctrl_host": h,
-        "ctrl_port": p,
-        "log_storage": "disk",
-    }, fh)
-print("READY", flush=True)
-while True:
-    c, _ = s.accept()
-    time.sleep(20)
-`;
-
-  const child = spawn(py, ['-B', '-c', helperScript, TOOLS_DIR, key, portUrl, statePath], {
-    env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData },
-    windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
 
   const stallSockets = new Set();
   const stallSrv = net.createServer((sock) => {
@@ -783,20 +717,20 @@ while True:
 
   const liveSockets = new Set();
   let liveSrv = null;
+  let stallHelper = null;
   const mgr = new BrokerStreamManager({ ackTimeoutMs: 60 });
 
   try {
     process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
 
-    await new Promise((resolveReady, rejectReady) => {
-      let buf = '';
-      child.stdout.on('data', (d) => {
-        buf += d.toString('utf-8');
-        if (buf.includes('READY')) resolveReady();
-      });
-      child.on('exit', (code) => rejectReady(new Error(`Helper exited prematurely (${code})`)));
-      setTimeout(() => rejectReady(new Error('Helper start timeout')), 5000);
+    stallHelper = await spawnStallingBrokerHelper({
+      py,
+      appData,
+      runtimeDir,
+      stateFileName: 'mon_unresp_guard.json',
+      targetKey: key,
+      portUrl,
     });
 
     await assert.rejects(() => ensureBroker({ portUrl }), /unresponsive/i);
@@ -919,7 +853,7 @@ while True:
     assert.equal(mgr.getClientTargetStatus(liveKey, 'c2').unreadCount, 2);
   } finally {
     mgr.closeAll();
-    if (child.exitCode === null) child.kill();
+    stallHelper?.stop();
     for (const s of [...stallSockets, ...liveSockets]) s.destroy();
     if (liveSrv) await new Promise((r) => liveSrv.close(r));
     await new Promise((r) => stallSrv.close(r));

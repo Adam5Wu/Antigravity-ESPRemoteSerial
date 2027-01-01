@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
 import {
   createEnvGuard,
   launchBrowser,
@@ -17,196 +17,13 @@ import {
 } from '../../shared/test/screenshotHarness.mjs';
 import { startSidecar } from '../../sidecars/monitor/main.mjs';
 import { createStateStore } from '../../sidecars/monitor/stateStore.mjs';
-import { normalizeTargetInput } from '../../sidecars/monitor/targets.mjs';
+import {
+  createFakeStreamManager,
+  startMockBrokerServers,
+} from '../../tests/lib/brokerFixture.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-
-function readPluginPanelVersion() {
-  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin.json'), 'utf8'));
-  return `v${String(manifest.version).trim().replace(/^[vV]/, '')}`;
-}
-
-function createFakeStreamManager(mockData) {
-  let stateSeq = 1;
-  let attachedKey = null;
-  const waiters = new Set();
-  const brokerMap = new Map();
-  const lines = Array.isArray(mockData.lines) ? mockData.lines.map((l) => ({ ...l })) : [];
-  const seq = lines.length > 0 ? lines[lines.length - 1].seq : 0;
-
-  for (const t of mockData.targets || []) {
-    if (!t.active || !t.broker) continue;
-    const norm = normalizeTargetInput(t);
-    const b = t.broker;
-    brokerMap.set(norm.targetKey, {
-      pid: b.pid,
-      state: b.state,
-      unresponsive: b.state === 'unresponsive',
-      baud: b.baud,
-      watcherCount: b.watcherCount,
-      watchers: Array.from({ length: b.watcherCount || 0 }, (_, idx) => ({
-        pid: 20000 + idx,
-        label: idx === 0 ? 'UI' : 'pio-agent',
-      })),
-      leaseHolder: null,
-      linesLogged: lines.length,
-      bytesRx: b.bytesRx,
-      logFile: b.logFile,
-      logStorage: b.logStorage,
-    });
-  }
-
-  const notify = () => {
-    stateSeq += 1;
-    for (const wake of [...waiters]) {
-      waiters.delete(wake);
-      wake();
-    }
-  };
-
-  const makeSnapshot = (targetKey, sinceSeq = 0) => ({
-    targetKey,
-    sessionId: `sess-screenshot-${targetKey}`,
-    streamState: 'attached',
-    seq,
-    stateSeq,
-    truncated: false,
-    broker: brokerMap.get(targetKey) || null,
-    lines: lines.filter((l) => l.seq > sinceSeq),
-  });
-
-  return {
-    touchClientPresence() {},
-    syncActiveBrokers() {},
-    syncClientReadBaselines() {},
-    getAttachedTargetKeys() {
-      return new Set(attachedKey ? [attachedKey] : []);
-    },
-    getClientTargetStatus(key) {
-      return {
-        attached: key === attachedKey,
-        pinned: false,
-        unreadCount: 0,
-      };
-    },
-    async connect({ targetKey }) {
-      attachedKey = targetKey;
-      notify();
-      return { ...makeSnapshot(targetKey, 0), unreadCount: 0 };
-    },
-    async setPin({ targetKey, pinned }) {
-      return {
-        pinned: Boolean(pinned),
-        attached: targetKey === attachedKey,
-        snapshot: targetKey === attachedKey ? makeSnapshot(targetKey, 0) : null,
-      };
-    },
-    async detachClient(targetKey) {
-      if (attachedKey === targetKey) attachedKey = null;
-      notify();
-    },
-    markClientSeen() {},
-    async snapshotActiveViewCursors() {},
-    detachClientEverywhere() {
-      attachedKey = null;
-      notify();
-    },
-    async poll({ targetKey, sinceSeq = 0, sinceStateSeq = 0, waitMs = 1000 }) {
-      if (sinceSeq >= seq && sinceStateSeq >= stateSeq && waitMs > 0) {
-        await new Promise((resolve) => {
-          const finish = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-          const timer = setTimeout(() => {
-            waiters.delete(finish);
-            resolve();
-          }, Math.min(waitMs, 1500));
-          waiters.add(finish);
-        });
-      }
-      return makeSnapshot(targetKey, sinceSeq);
-    },
-    async executeAction(_targetKey, action) {
-      return { ok: true, action };
-    },
-    closeAll() {
-      for (const wake of [...waiters]) {
-        waiters.delete(wake);
-        wake();
-      }
-    },
-  };
-}
-
-async function startMockBrokerServers(mockData, runtimeDir) {
-  const servers = [];
-  const sockets = new Set();
-  const lineCount = Array.isArray(mockData.lines) ? mockData.lines.length : 0;
-  let idx = 0;
-
-  for (const t of mockData.targets || []) {
-    if (!t.active || !t.broker) continue;
-    const norm = normalizeTargetInput(t);
-    const b = t.broker;
-    const payload = JSON.stringify({
-      ok: true,
-      pid: b.pid,
-      target_key: norm.targetKey,
-      port_url: norm.portUrl,
-      state: b.state,
-      baud: b.baud,
-      watcher_count: b.watcherCount,
-      watchers: Array.from({ length: b.watcherCount || 0 }, (_, wi) => ({
-        pid: 20000 + wi,
-        label: wi === 0 ? 'UI' : 'pio-agent',
-      })),
-      lines_logged: lineCount,
-      bytes_rx: b.bytesRx,
-      log_file: b.logFile,
-      log_storage: b.logStorage,
-    });
-
-    const server = net.createServer((socket) => {
-      sockets.add(socket);
-      socket.on('close', () => sockets.delete(socket));
-      socket.on('error', () => {});
-      let buf = '';
-      socket.on('data', (chunk) => {
-        buf += chunk.toString('utf8');
-        if (buf.includes('\n')) {
-          socket.end(`${payload}\n`);
-        }
-      });
-    });
-
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const ctrlPort = server.address().port;
-    servers.push(server);
-
-    const stateFile = path.join(runtimeDir, `mon_mock_${idx}.json`);
-    idx += 1;
-    fs.writeFileSync(
-      stateFile,
-      JSON.stringify({
-        pid: b.pid,
-        ctrl_host: '127.0.0.1',
-        ctrl_port: ctrlPort,
-        target_key: norm.targetKey,
-        port_url: norm.portUrl,
-      }),
-      'utf8',
-    );
-  }
-
-  return async () => {
-    for (const sock of sockets) {
-      sock.destroy();
-    }
-    await Promise.all(servers.map((srv) => new Promise((resolve) => srv.close(() => resolve()))));
-  };
-}
 
 async function main() {
   const args = parseScreenshotArgs(process.argv.slice(2));
@@ -220,7 +37,8 @@ async function main() {
   }
 
   const mockData = JSON.parse(fs.readFileSync(path.join(__dirname, 'mock-data.json'), 'utf8'));
-  const expectedPanelVersion = readPluginPanelVersion();
+  const expectedPanelVersion = readSidecarVersion(path.join(REPO_ROOT, 'sidecars', 'monitor'));
+  assert.match(expectedPanelVersion, /^v\d+\.\d+\.\d+/);
   const outDir = args.outDir ? path.resolve(args.outDir) : path.join(REPO_ROOT, 'assets');
   const themes = args.theme === 'both' ? ['dark', 'light'] : [args.theme];
   const outDark = themes.includes('dark') ? path.join(outDir, 'panel-dark.png') : null;
@@ -243,8 +61,8 @@ async function main() {
   }
   stateStore.save();
 
-  const streamManager = createFakeStreamManager(mockData);
-  const stopBrokers = await startMockBrokerServers(mockData, runtimeDir);
+  const streamManager = createFakeStreamManager({ mockData });
+  const mockBrokers = await startMockBrokerServers({ runtimeDir, mockData });
   const uiToken = 'esp-screenshot-token';
   const sidecar = await startSidecar({
     webPort: 0,
@@ -321,7 +139,7 @@ async function main() {
       await browser.close();
     }
     await sidecar.close();
-    await stopBrokers();
+    await mockBrokers.close();
     fs.rmSync(tempRoot, { recursive: true, force: true });
     envGuard.restore();
   }

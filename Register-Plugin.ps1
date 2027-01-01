@@ -17,7 +17,6 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory = $false)]
-    [Alias('PluginDir')]
     [string]$PluginRoot = (Join-Path $HOME '.gemini\config\plugins\serial-monitor'),
 
     [Parameter(Mandatory = $false)]
@@ -35,12 +34,7 @@ if ([string]::IsNullOrWhiteSpace($PluginRoot)) {
 }
 
 $srcRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $MyInvocation.MyCommand.Path)).Path.TrimEnd('\', '/')
-$regDir = [System.IO.Path]::GetFullPath($PSCmdlet.GetUnresolvedProviderPathFromPSPath($PluginRoot)).TrimEnd('\', '/')
-
-if ($srcRoot.Equals($regDir, [System.StringComparison]::OrdinalIgnoreCase)) {
-    Write-Host "Repository is already located at '$regDir'; skipping bundle copy." -ForegroundColor Green
-    exit 0
-}
+$resolvedPluginRoot = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($PluginRoot)
 
 $mirrorHelper = Join-Path $srcRoot 'shared\ps\Mirror-PluginFiles.ps1'
 if (-not [System.IO.File]::Exists($mirrorHelper)) {
@@ -48,29 +42,23 @@ if (-not [System.IO.File]::Exists($mirrorHelper)) {
 }
 . $mirrorHelper
 
-Assert-SafePluginRoot -PluginRoot $regDir -ExpectedPluginId 'serial-monitor' -AllowForce:$Force
-
-$srcSidecarDir = Join-Path $srcRoot 'sidecars\monitor'
-$sidecarSrcPath = Join-Path $srcSidecarDir 'sidecar.json'
-if (-not [System.IO.File]::Exists($sidecarSrcPath)) {
-    throw "Missing source sidecar manifest: '$sidecarSrcPath'"
-}
-
-$requiredSourceRelPaths = New-Object 'System.Collections.Generic.List[string]'
-foreach ($req in @(
+$linkRequiredRelPaths = @(
     'plugin.json',
     'LICENSE',
     'assets\logo.svg',
     'skills\esp-remote-serial\SKILL.md',
     'tools\serial_monitor.py',
     'tools\pio_hub4com_rfc2217.py',
-    'sidecars\monitor\sidecar.json',
-    'sidecars\monitor\main.mjs'
-)) {
-    [void]$requiredSourceRelPaths.Add($req)
-}
+    'sidecars\monitor\sidecar.json'
+)
 
-$sharedRuntimeFiles = @(
+$copyRequired = New-Object 'System.Collections.Generic.List[string]'
+foreach ($req in ($linkRequiredRelPaths + @(
+    'sidecars\monitor\package.json',
+    'sidecars\monitor\main.mjs',
+    'sidecars\monitor\index.html',
+    'sidecars\monitor\styles.css',
+    'sidecars\monitor\app.js',
     'shared\js\sidecarBootstrap.mjs',
     'shared\js\dataDir.mjs',
     'shared\js\fsAtomic.mjs',
@@ -79,161 +67,74 @@ $sharedRuntimeFiles = @(
     'shared\ui\themeSync.js',
     'shared\ui\themeTokens.css',
     'shared\ui\twoClickArm.js',
+    'shared\ui\toast.js',
+    'shared\ui\components.css',
     'shared\py\antigravity_common\__init__.py',
     'shared\py\antigravity_common\data_dir.py'
-)
+))) {
+    if (-not $copyRequired.Contains($req)) {
+        [void]$copyRequired.Add($req)
+    }
+}
 
 if (-not $LinkSource) {
-    foreach ($f in @('package.json', 'index.html', 'styles.css', 'app.js')) {
-        [void]$requiredSourceRelPaths.Add("sidecars\monitor\$f")
-    }
-    foreach ($sf in $sharedRuntimeFiles) {
-        [void]$requiredSourceRelPaths.Add($sf)
-    }
-}
-
-foreach ($rel in $requiredSourceRelPaths) {
-    $fullSrc = Join-Path $srcRoot $rel
-    if (-not [System.IO.File]::Exists($fullSrc)) {
-        throw "Required plugin source file not found: $fullSrc"
-    }
-}
-
-$normSrcRoot = $srcRoot -replace '\\', '/'
-$sidecarArgs = if ($LinkSource) {
-    @("$normSrcRoot/sidecars/monitor/main.mjs")
-}
-else {
-    @('main.mjs')
-}
-$targetDesc = if ($LinkSource) {
-    "$normSrcRoot/sidecars/monitor/main.mjs (linked)"
-}
-else {
-    "$regDir\sidecars\monitor\main.mjs (self-contained)"
-}
-
-$baseBundleFiles = @(
-    'plugin.json',
-    'LICENSE',
-    'assets\logo.svg',
-    'skills\esp-remote-serial\SKILL.md'
-)
-$optionalFiles = @('README.md', 'CHANGELOG.md')
-$mirrorDirs = @('skills\esp-remote-serial')
-$srcDocsDir = Join-Path $srcRoot 'docs'
-$hasSrcDocs = [System.IO.Directory]::Exists($srcDocsDir) -and (@(Get-ChildItem -LiteralPath $srcDocsDir -File -ErrorAction SilentlyContinue).Count -gt 0)
-if ($hasSrcDocs) {
-    $mirrorDirs += 'docs'
-}
-$preservePaths = @('sidecars\monitor\sidecar.json')
-
-$requiredLayout = New-Object 'System.Collections.Generic.List[string]'
-foreach ($req in @(
-    'plugin.json',
-    'LICENSE',
-    'assets\logo.svg',
-    'skills\esp-remote-serial\SKILL.md',
-    'tools\serial_monitor.py',
-    'tools\pio_hub4com_rfc2217.py',
-    'sidecars\monitor\sidecar.json'
-)) {
-    [void]$requiredLayout.Add($req)
-}
-
-$srcToolsDir = Join-Path $srcRoot 'tools'
-$destToolsDir = Join-Path $regDir 'tools'
-
-if ($LinkSource) {
-    if (-not [System.IO.Directory]::Exists($regDir)) {
-        [void][System.IO.Directory]::CreateDirectory($regDir)
-    }
-    Remove-DirectoryReparseSafe -Path $destToolsDir
-    New-Item -ItemType Junction -Path $destToolsDir -Target $srcToolsDir | Out-Null
-
-    $destSharedDir = Join-Path $regDir 'shared'
-    if (Test-Path -LiteralPath $destSharedDir) {
-        Remove-DirectoryReparseSafe -Path $destSharedDir
-    }
-
-    $bundleFiles = $baseBundleFiles
-    $pruneDirs = @('assets', 'sidecars\monitor', 'skills')
-    if ($hasSrcDocs) { $pruneDirs += 'docs' }
-}
-else {
-    if (Test-Path -LiteralPath $destToolsDir) {
-        $toolsItem = Get-Item -LiteralPath $destToolsDir -Force
-        if ((($toolsItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or (-not $toolsItem.PSIsContainer)) {
-            Remove-DirectoryReparseSafe -Path $destToolsDir
+    $srcPkgDir = Join-Path $srcRoot 'tools\_serial_monitor'
+    if ([System.IO.Directory]::Exists($srcPkgDir)) {
+        foreach ($pyMod in @(Get-ChildItem -LiteralPath $srcPkgDir -Filter '*.py' -File | Sort-Object Name)) {
+            [void]$copyRequired.Add("tools\_serial_monitor\$($pyMod.Name)")
         }
     }
+    $srcSidecarDir = Join-Path $srcRoot 'sidecars\monitor'
+    if ([System.IO.Directory]::Exists($srcSidecarDir)) {
+        foreach ($mjsMod in @(Get-ChildItem -LiteralPath $srcSidecarDir -Filter '*.mjs' -File | Sort-Object Name)) {
+            $relMjs = "sidecars\monitor\$($mjsMod.Name)"
+            if (-not $copyRequired.Contains($relMjs)) {
+                [void]$copyRequired.Add($relMjs)
+            }
+        }
+    }
+    $srcUiDir = Join-Path $srcRoot 'sidecars\monitor\ui'
+    if ([System.IO.Directory]::Exists($srcUiDir)) {
+        foreach ($uiMod in @(Get-ChildItem -LiteralPath $srcUiDir -Filter '*.js' -File | Sort-Object Name)) {
+            [void]$copyRequired.Add("sidecars\monitor\ui\$($uiMod.Name)")
+        }
+    }
+}
 
-    $sidecarMjsFiles = @(
-        Get-ChildItem -LiteralPath $srcSidecarDir -Filter '*.mjs' -File |
-            Sort-Object Name |
-            ForEach-Object { "sidecars\monitor\$($_.Name)" }
-    )
-    $sidecarStaticFiles = @(
+$forbiddenRelPaths = @(
+    'assets\panel-dark.png',
+    'assets\panel-light.png',
+    'shared\.git',
+    'shared\test',
+    'shared\tests'
+)
+
+Invoke-AgyPluginRegistration `
+    -SourceRoot $srcRoot `
+    -PluginRoot $resolvedPluginRoot `
+    -PluginId 'serial-monitor' `
+    -SidecarManifestRelPath 'sidecars\monitor\sidecar.json' `
+    -SidecarEntryRelPath 'sidecars\monitor\main.mjs' `
+    -BaseBundleFiles @('plugin.json', 'LICENSE', 'assets\logo.svg', 'skills\esp-remote-serial\SKILL.md') `
+    -OptionalFiles @('README.md', 'CHANGELOG.md') `
+    -ExtraBundleFiles @(
+        'tools\serial_monitor.py',
+        'tools\pio_hub4com_rfc2217.py',
         'sidecars\monitor\package.json',
         'sidecars\monitor\index.html',
         'sidecars\monitor\styles.css',
         'sidecars\monitor\app.js'
-    )
-    $toolEntryFiles = @(
-        'tools\serial_monitor.py',
-        'tools\pio_hub4com_rfc2217.py'
-    )
-
-    $bundleFiles = $baseBundleFiles + $toolEntryFiles + $sidecarStaticFiles + $sidecarMjsFiles + $sharedRuntimeFiles
-    $srcPkgDir = Join-Path $srcToolsDir '_serial_monitor'
-    if ([System.IO.Directory]::Exists($srcPkgDir)) {
-        $mirrorDirs += 'tools\_serial_monitor'
-        foreach ($pyMod in @(Get-ChildItem -LiteralPath $srcPkgDir -Filter '*.py' -File | Sort-Object Name)) {
-            [void]$requiredLayout.Add("tools\_serial_monitor\$($pyMod.Name)")
-        }
-    }
-    $srcUiDir = Join-Path $srcSidecarDir 'ui'
-    if ([System.IO.Directory]::Exists($srcUiDir)) {
-        $mirrorDirs += 'sidecars\monitor\ui'
-        foreach ($uiMod in @(Get-ChildItem -LiteralPath $srcUiDir -Filter '*.js' -File | Sort-Object Name)) {
-            [void]$requiredLayout.Add("sidecars\monitor\ui\$($uiMod.Name)")
-        }
-    }
-    $pruneDirs = @('assets', 'shared', 'sidecars\monitor', 'skills', 'tools')
-    if ($hasSrcDocs) { $pruneDirs += 'docs' }
-
-    foreach ($rf in ($sidecarStaticFiles + $sidecarMjsFiles + $sharedRuntimeFiles)) {
-        [void]$requiredLayout.Add($rf)
-    }
-}
-
-[void](Sync-PluginBundleFiles `
-    -SourceRoot $srcRoot `
-    -DestRoot $regDir `
-    -BundleFiles $bundleFiles `
-    -OptionalFiles $optionalFiles `
-    -MirrorDirs $mirrorDirs `
-    -PruneDirs $pruneDirs `
-    -PreserveDestRelPaths $preservePaths)
-
-if (-not $hasSrcDocs) {
-    $destDocsDir = Join-Path $regDir 'docs'
-    if (Test-Path -LiteralPath $destDocsDir) {
-        Remove-DirectoryReparseSafe -Path $destDocsDir
-    }
-}
-
-Write-RegisteredSidecarManifest `
-    -SourcePath $sidecarSrcPath `
-    -DestPath (Join-Path $regDir 'sidecars\monitor\sidecar.json') `
-    -CommandArgs $sidecarArgs `
-    -RemoveEnvKeys @('SERIAL_MONITOR_SCRIPT') `
-    -SyncTimestampEnvVar 'SERIAL_MONITOR_SYNCED_AT'
-
-[void](Test-PluginRegisteredLayout `
-    -PluginRoot $regDir `
-    -RequiredRelPaths @($requiredLayout.ToArray()) `
-    -ForbiddenRelPaths @('assets\panel-dark.png', 'assets\panel-light.png', 'shared\.git', 'shared\test', 'shared\tests') `
-    -ThrowOnFailure)
-
-Write-Host "Registered plugin 'serial-monitor' -> $targetDesc" -ForegroundColor Green
+    ) `
+    -MirrorDirs @('skills\esp-remote-serial') `
+    -HasToolsDir $true `
+    -LinkToolsDir $true `
+    -LinkSharedDir $false `
+    -ExtraSharedPy @('antigravity_common\__init__.py', 'antigravity_common\data_dir.py') `
+    -PreserveSidecarPatterns @('runtime.json', '*.log') `
+    -SyncTimestampEnvVar 'SERIAL_MONITOR_SYNCED_AT' `
+    -RequiredRelPaths @($copyRequired.ToArray()) `
+    -LinkRequiredRelPaths $linkRequiredRelPaths `
+    -ForbiddenRelPaths $forbiddenRelPaths `
+    -LinkForbiddenRelPaths $forbiddenRelPaths `
+    -LinkSource:$LinkSource `
+    -Force:$Force

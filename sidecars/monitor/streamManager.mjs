@@ -12,6 +12,7 @@ import {
   serializeBrokerInfo,
 } from './session.mjs';
 import { DEFAULT_BAUD, canonicalTargetKey } from './targets.mjs';
+import { computeUnreadDividerSeq } from './ui/logView.js';
 
 const DEFAULT_KNOWN_CLIENT_TTL_MS = 15 * 60_000;
 const SWEEP_INTERVAL_MS = 2_500;
@@ -125,19 +126,7 @@ export class BrokerStreamManager {
       }
       return null;
     }
-    let count = 0;
-    let earliestDeviceSeq = null;
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const entry = lines[i];
-      if (entry?.kind === 'device') {
-        earliestDeviceSeq = entry.seq;
-        count++;
-        if (count >= unreadCount) {
-          return entry.seq;
-        }
-      }
-    }
-    return earliestDeviceSeq;
+    return computeUnreadDividerSeq(lines, unreadCount);
   }
 
   async _settleInitialTailReplay(session, expectLines = false) {

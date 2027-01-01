@@ -46,7 +46,7 @@ cd Antigravity-ESPRemoteSerial
 powershell -ExecutionPolicy Bypass -File .\Register-Plugin.ps1
 ```
 
-Pass `-PluginRoot <path>` (alias `-PluginDir`) to target a custom plugin location, `-Force` to overwrite a non-empty directory, or `-LinkSource` during worktree development to mount the tools directory via an NTFS junction and point sidecar startup at your working copy.
+Pass `-PluginRoot <path>` to target a custom plugin location, `-Force` to overwrite a non-empty directory, or `-LinkSource` during worktree development to mount the tools directory via an NTFS junction and point sidecar startup at your working copy.
 
 ---
 
@@ -85,7 +85,7 @@ pio run --disable-auto-clean -t upload --upload-port "rfc2217://<host>:<port>?ig
 - **`ANTIGRAVITY_APP_DATA_DIR` / `ANTIGRAVITY_EXECUTABLE_DATA_DIR`**: Base Antigravity data directory (defaults to `~/.gemini/antigravity` when unset). Sidecar state, bookmarks, runtime locks, and disk logs resolve under `<ANTIGRAVITY_APP_DATA_DIR>/sidecar_data/serial-monitor/monitor/data`. Non-foreign `ANTIGRAVITY_EXECUTABLE_DATA_DIR` values are honored by the sidecar and Python CLI (foreign plugin directories are ignored), while RAMDisk discovery ignores it and uses `CACHED_RAM_BUILD_DATA_DIR` or `ANTIGRAVITY_APP_DATA_DIR`.
 - **`CACHED_RAM_BUILD_DATA_DIR`**: Overrides the `Antigravity-CachedRAMBuild` data directory queried for RAMDisk log placement (defaults to `<ANTIGRAVITY_APP_DATA_DIR>/sidecar_data/cached-ram-build/manager/data`). Unrelated plugin data-dir variables never redirect this lookup, and absent or dormant RAMDisk setups fall back silently to disk logs.
 - **`SERIAL_MONITOR_PYTHON`**: Overrides automatic PlatformIO/uv/pipx Python interpreter discovery for the Node sidecar and test runner.
-- **`SERIAL_MONITOR_SCRIPT`**: Optional override for the sidecar when spawning `serial_monitor.py`; stripped from the installed sidecar manifest by `Register-Plugin.ps1` copy mode and left explicit when developers configure custom script locations. Diagnostic PID probes and upload leases ignore overrides and always resolve the bundled `tools/serial_monitor.py`.
+- **`SERIAL_MONITOR_SCRIPT`**: Optional override for the sidecar when spawning `serial_monitor.py` when developers configure custom script locations. Diagnostic PID probes and upload leases ignore overrides and always resolve the bundled `tools/serial_monitor.py`.
 - **`AGY_SERIAL_PORT`**: Default `--port` URL/COM target for CLI commands when `--port` is omitted.
 - **`ORIG_ESPTOOL_PATH`**: Optional fallback path used by standalone esptool wrapper tests when PlatformIO packages are absent.
 
@@ -105,7 +105,7 @@ Supported flags:
 - `-Order <mode>` / `-OrderSeed <int>`: Controls intra-file test ordering (shuffle, reverse, or canonical; defaults to shuffle with an auto-generated replay seed).
 - `-NoRamTemp`: Disables automatic CRB RAMDisk scratch redirection and keeps system temporary directories.
 - `-MaxWorkers <int>` (or `AGY_TEST_MAX_WORKERS`): Overrides automatic CPU/SMT-aware parallel worker sizing.
-- `-Sequential` (alias `-Serial`): Disables parallel sub-suite execution; reserved strictly for triaging or reproducing failures rather than routine verification.
+- `-Sequential`: Disables parallel sub-suite execution; reserved strictly for triaging or reproducing failures rather than routine verification.
 - `-CiOnly`: Reserved for GitHub Actions CI (`windows-latest`) to restrict execution to host-independent suites; local development runs the full suite by default.
 - `-QuietPass` / `-JsonReport <path>`: Suppresses verbose logs on passing suites and writes structured timing telemetry.
 

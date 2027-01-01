@@ -10,6 +10,7 @@ import { createEnvGuard } from '../shared/test/headlessBrowser.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 import { getAntigravityAppDataDir } from '../shared/js/dataDir.mjs';
 import { writeJsonAtomicSync } from '../shared/js/fsAtomic.mjs';
+import { readSidecarVersion } from '../shared/js/sidecarBootstrap.mjs';
 import {
   BUNDLED_SCRIPT_PATH,
   _resetPythonDiscoveryCacheForTest,
@@ -39,20 +40,20 @@ import {
 import { createStateStore } from '../sidecars/monitor/stateStore.mjs';
 import { BrokerStreamManager } from '../sidecars/monitor/streamManager.mjs';
 import * as uiApiMod from '../sidecars/monitor/uiApi.mjs';
-import { buildMergedTargets, renderIndexHtml } from '../sidecars/monitor/uiApi.mjs';
-import { createSidecarApp, startSidecar } from '../sidecars/monitor/main.mjs';
+import { buildMergedTargets } from '../sidecars/monitor/uiApi.mjs';
+import { startSidecar } from '../sidecars/monitor/main.mjs';
 import { SidecarApp as MockSdkSidecarApp, Response as MockSdkResponse } from '../shared/test/mockSidecarSdk.mjs';
 import {
-  PY_FILETIME_SNIPPET,
   REPO_ROOT,
   SERIAL_MONITOR_PY,
   TOOLS_DIR,
   createTempEnv,
   queryPidFiletime,
-  readPluginPanelVersion,
+  spawnStallingBrokerHelper,
 } from './lib/brokerFixture.mjs';
 
-const EXPECTED_PANEL_VERSION = readPluginPanelVersion();
+const EXPECTED_PANEL_VERSION = readSidecarVersion(join(REPO_ROOT, 'sidecars', 'monitor'));
+assert.match(EXPECTED_PANEL_VERSION, /^v\d+\.\d+\.\d+/);
 
 registerOrderedTests(
   test,
@@ -232,61 +233,24 @@ registerOrderedTests(
   const key = canonicalTargetKey(portUrl);
   const runtimeDir = join(appData, 'sidecar_data', 'serial-monitor', 'monitor', 'data', 'runtime');
   mkdirSync(runtimeDir, { recursive: true });
-  const statePath = join(runtimeDir, 'mon_deadbeef00000001.json');
-
-  const helperScript = `
-import json, os, socket, sys, time
-sys.path.insert(0, sys.argv[1])
-${PY_FILETIME_SNIPPET}
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.bind(("127.0.0.1", 0))
-s.listen(4)
-h, p = s.getsockname()
-ft = get_process_start_filetime_utc(None)
-data = {
-    "pid": os.getpid(),
-    "startFileTimeUtc": ft,
-    "target_key": sys.argv[2],
-    "port_url": sys.argv[3],
-    "baud": 74880,
-    "ctrl_host": h,
-    "ctrl_port": p,
-    "log_file": sys.argv[4],
-    "log_storage": "disk",
-}
-with open(sys.argv[5], "w", encoding="utf-8") as fh:
-    json.dump(data, fh)
-print("READY", flush=True)
-while True:
-    c, _ = s.accept()
-    time.sleep(20)
-`;
-
-  const child = spawn(
-    py,
-    ['-B', '-c', helperScript, TOOLS_DIR, key, portUrl, join(root, 'helper.log'), statePath],
-    {
-      env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData },
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }
-  );
   const mgr = new BrokerStreamManager();
+  let stallHelper = null;
 
   try {
     process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     const stateStore = createStateStore(join(appData, 'sidecar_data', 'serial-monitor', 'monitor', 'data', 'state.json'));
 
-    await new Promise((resolveReady, rejectReady) => {
-      let buf = '';
-      child.stdout.on('data', (d) => {
-        buf += d.toString('utf-8');
-        if (buf.includes('READY')) resolveReady();
-      });
-      child.on('exit', (code) => rejectReady(new Error(`Helper exited prematurely (${code})`)));
-      setTimeout(() => rejectReady(new Error('Helper start timeout')), 5000);
+    stallHelper = await spawnStallingBrokerHelper({
+      py,
+      appData,
+      runtimeDir,
+      stateFileName: 'mon_deadbeef00000001.json',
+      targetKey: key,
+      portUrl,
+      logFile: join(root, 'helper.log'),
     });
+    const statePath = stallHelper.statePath;
 
     const brokers = await listActiveBrokers();
     assert.equal(brokers.length, 1);
@@ -305,7 +269,7 @@ while True:
     assert.equal(existsSync(statePath), false);
   } finally {
     mgr.closeAll();
-    if (child.exitCode === null) child.kill();
+    stallHelper?.stop();
     envGuard.restore();
     rmSync(root, { recursive: true, force: true });
   }
@@ -556,8 +520,12 @@ while True:
     delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
 
     const deadMon = join(runtimeDir, 'mon_dead0001.json');
-    const deadRamLock = join(locksDir, '999999-111111.json');
-    writeFileSync(deadRamLock, JSON.stringify({ pid: 999999, startFileTimeUtc: '111111' }), 'utf-8');
+    const deadRamLock = join(locksDir, '999999-111111-serial-broker-00112233.json');
+    writeFileSync(
+      deadRamLock,
+      JSON.stringify({ pid: 999999, startFileTimeUtc: '111111', kind: 'serial-broker', nonce: '00112233' }),
+      'utf-8'
+    );
     writeFileSync(
       deadMon,
       JSON.stringify({
@@ -660,9 +628,6 @@ while True:
     const customStore = createStateStore(customStateFile);
     const customMgr = new BrokerStreamManager({ knownClientTtlMs: 500 });
 
-    const app = await createSidecarApp({ webPort: 0, uiToken: 'test-create-app' });
-    assert.ok(app && typeof app.api === 'function');
-
     handle = await startSidecar({
       webPort: 0,
       uiToken: 'test-tok',
@@ -687,12 +652,11 @@ while True:
       `GET / must render #panel-version with ${EXPECTED_PANEL_VERSION}`
     );
     assert.equal(html.includes('<!--SIDECAR_VERSION-->'), false, 'GET / must replace SIDECAR_VERSION placeholder');
-    const cssMatch = /href="(\/styles\.css\?v=([a-z0-9]+(?:-[a-z0-9]+)?))"/i.exec(html);
+    const cssMatch = /href="(\/styles\.css\?v=([a-z0-9]+(?:-[a-z0-9]+)*))"/i.exec(html);
     const jsMatch = /<script\b[^>]*\bsrc="(\/app\.js\?v=([a-z0-9]+))"[^>]*>/i.exec(html);
     assert.ok(cssMatch, 'index HTML must inject ?v= query string on /styles.css');
     assert.ok(jsMatch, 'index HTML must inject ?v= query string on classic <script src="/app.js">');
     assert.ok(!/\btype=["']?module\b/i.test(html), 'index HTML must not contain type="module"');
-    assert.equal(renderIndexHtml(join(REPO_ROOT, 'sidecars', 'monitor')), html);
 
     for (const [assetPath, expectedCt, isJs] of [
       ['/styles.css', /^text\/css\b/i, false],

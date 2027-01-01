@@ -318,16 +318,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_brk.add_argument("--host-name", type=str, default=None)
     p_brk.set_defaults(func=cmd_broker_internal)
 
-    # `watch` (and alias `start`) for per-conversation Background Task UI streaming
-    for name in ("watch", "start"):
-        p_w = sub.add_parser(name, help="Auto-start broker (if needed) and stream live serial output to stdout.")
-        p_w.add_argument("--port", "-p", default=default_port, required=(default_port is None), help="COM port or rfc2217:// URL")
-        p_w.add_argument("--baud", "-b", type=int, default=DEFAULT_BAUD, help=f"Baud rate (default: {DEFAULT_BAUD})")
-        p_w.add_argument("--tail", type=int, default=20, help="Recent log lines to replay on attach (default: 20, 0 for none)")
-        p_w.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT, help=f"Broker idle auto-exit seconds (default: {int(DEFAULT_IDLE_TIMEOUT)})")
-        p_w.add_argument("--label", default=None, help="Optional watcher label shown in `status`")
-        p_w.add_argument("--truncate", action="store_true", help="Truncate log file if starting a fresh broker")
-        p_w.set_defaults(func=cmd_watch)
+    # `watch` for per-conversation Background Task UI streaming
+    p_w = sub.add_parser("watch", help="Auto-start broker (if needed) and stream live serial output to stdout.")
+    p_w.add_argument("--port", "-p", default=default_port, required=(default_port is None), help="COM port or rfc2217:// URL")
+    p_w.add_argument("--baud", "-b", type=int, default=DEFAULT_BAUD, help=f"Baud rate (default: {DEFAULT_BAUD})")
+    p_w.add_argument("--tail", type=int, default=20, help="Recent log lines to replay on attach (default: 20, 0 for none)")
+    p_w.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT, help=f"Broker idle auto-exit seconds (default: {int(DEFAULT_IDLE_TIMEOUT)})")
+    p_w.add_argument("--label", default=None, help="Optional watcher label shown in `status`")
+    p_w.add_argument("--truncate", action="store_true", help="Truncate log file if starting a fresh broker")
+    p_w.set_defaults(func=cmd_watch)
 
     p_ens = sub.add_parser("ensure", help="Ensure detached broker is running for --port and return immediately.")
     p_ens.add_argument("--port", "-p", default=default_port, required=(default_port is None))

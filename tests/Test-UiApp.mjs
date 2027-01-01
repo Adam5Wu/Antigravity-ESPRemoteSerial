@@ -19,15 +19,14 @@ registerOrderedTests(
   const uiDir = join(REPO_ROOT, 'sidecars', 'monitor');
   const uiSources = [
     'app.js',
-    join('ui', 'api.js'),
     join('ui', 'sort.js'),
-    join('ui', 'armControls.js'),
     join('ui', 'logView.js'),
     join('ui', 'render.js'),
   ]
     .map((rel) => readFileSync(join(uiDir, rel), 'utf-8'))
     .join('\n');
   const stylesCss = readFileSync(join(uiDir, 'styles.css'), 'utf-8');
+  const indexHtml = readFileSync(join(uiDir, 'index.html'), 'utf-8');
 
   assert.match(uiSources, /failed over\|unavailable/);
   assert.match(uiSources, /logStorage:\s*state\.liveBroker\.logStorage/);
@@ -40,18 +39,21 @@ registerOrderedTests(
   assert.equal(/\bTARGETS_POLL_MS\b/.test(uiSources), false, 'Legacy 2.5s /api/targets polling must be removed');
   assert.match(stylesCss, /--state-color\b/);
   assert.match(stylesCss, /\.chip-dot\.streaming,\s*\.chip-dot\.unresponsive\s*\{[^}]*box-shadow:/);
-  assert.match(stylesCss, /\.status-pill\.state-idle\s*\{[^}]*background:\s*var\(--sm-badge-bg\)/);
+  assert.match(stylesCss, /\.status-pill\.state-idle\s*\{[^}]*background:\s*var\(--agy-badge-bg\)/);
   assert.match(stylesCss, /\.chip-dot\.unresponsive\b/);
   assert.match(stylesCss, /\.status-pill\.state-unresponsive\b/);
   assert.equal(/Option 3|Option B|matches Antigravity-CachedRAMBuild/i.test(stylesCss), false);
   assert.equal(/\.chip-dot\.leased,\s*\.chip-dot\.paused\s*\{\s*background:/.test(stylesCss), false);
+  assert.match(indexHtml, /class="[^"]*\bagy-confirm-btn\b/);
+  assert.match(indexHtml, /class="[^"]*\bagy-confirm-progress\b/);
+  assert.match(indexHtml, /class="[^"]*\bagy-confirm-label\b/);
+  assert.match(indexHtml, /id="toast"\s+class="agy-toast"/);
+  assert.equal(stylesCss.includes('--two-click-ms'), false);
       },
     },
     {
       name: 'app.js client sorter: IPv4 numeric octet order, group order, nickname asc/desc + tie-breaking, and antisymmetry',
       fn: async () => {
-  const appJsCode = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
-
   const sample = [
     { targetKey: 'com12', isRemote: false, host: 'COM12', port: null, displayEndpoint: 'COM12', nickname: 'Board 2', active: true, uiAttached: true, configuredBaud: 74880 },
     { targetKey: 'com4', isRemote: false, host: 'COM4', port: null, displayEndpoint: 'COM4', nickname: 'Board 10', active: false, uiAttached: false, configuredBaud: 74880 },
@@ -102,7 +104,7 @@ registerOrderedTests(
     });
 
   try {
-    runApp(appJsCode);
+    runApp();
     await new Promise((r) => setTimeout(r, 20));
 
     // Endpoint ascending: IPv4 numeric (host then port) -> hostname natural -> COM natural
@@ -187,7 +189,6 @@ registerOrderedTests(
     {
       name: 'app.js recovers from stopped state on refreshTargets when external streaming or unresponsive broker starts',
       fn: async () => {
-  const appJsCode = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
   const key = 'rfc2217://127.0.0.1:3030';
 
   let currentTargets = [
@@ -250,7 +251,7 @@ registerOrderedTests(
   const { getEl, runApp, cleanup } = createAppSandbox({ fetchImpl: mockFetch });
 
   try {
-    runApp(appJsCode);
+    runApp();
     await new Promise((r) => setTimeout(r, 20));
 
     await getEl('btn-attach').dispatch('click');
@@ -346,7 +347,6 @@ registerOrderedTests(
     {
       name: 'app.js preserves target chip order when attaching/switching and persists sort control changes',
       fn: async () => {
-  const appJsCode = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
   const key1 = 'rfc2217://192.168.56.40:3030';
   const key2 = 'rfc2217://192.168.56.40:3040';
 
@@ -436,7 +436,7 @@ registerOrderedTests(
     getEl('target-strip').children.map((chip) => chip.children.find((c) => c.className === 'chip-title')?.textContent);
 
   try {
-    runApp(appJsCode);
+    runApp();
     await new Promise((r) => setTimeout(r, 20));
 
     assert.deepEqual(chipTitles(), ['Zulu Board', 'Alpha Board']);
@@ -467,7 +467,6 @@ registerOrderedTests(
     {
       name: 'app.js renders pinned tabs, unread counter pills (1..99, 99+), handles pin toggle, and detaches all on hide',
       fn: async () => {
-  const appJsCode = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
   const key1 = 'rfc2217://192.168.56.40:3030';
   const key2 = 'rfc2217://192.168.56.40:3040';
   const key3 = 'rfc2217://192.168.56.40:3050';
@@ -605,7 +604,7 @@ registerOrderedTests(
   });
 
   try {
-    runApp(appJsCode);
+    runApp();
     await new Promise((r) => setTimeout(r, 25));
 
     const chips = () => getEl('target-strip').children;
@@ -682,7 +681,6 @@ registerOrderedTests(
     {
       name: 'app.js unresponsive chip detach, togglePinTarget race, closure clientId on save/delete, and 2-click control independence',
       fn: async () => {
-  const appJsCode = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
   const keyOk = 'rfc2217://192.168.56.40:3030';
   const keyUnresp = 'rfc2217://192.168.56.40:3040';
   const keyRace = 'rfc2217://192.168.56.40:3050';
@@ -812,7 +810,7 @@ registerOrderedTests(
   };
 
   try {
-    runApp(appJsCode);
+    runApp();
     await new Promise((r) => setTimeout(r, 20));
 
     await getEl('btn-attach').dispatch('click');
@@ -835,6 +833,8 @@ registerOrderedTests(
     assert.equal(getEl('btn-attach').disabled, true);
     assert.equal(getEl('status-text').textContent, 'Unresponsive');
     assert.match(getEl('toast').textContent, /unresponsive/i);
+    assert.equal(getEl('toast').classList.contains('visible'), true);
+    assert.equal(getEl('toast').getAttribute('aria-hidden'), 'false');
     assert.equal(getEl('log-viewport').children.some((c) => String(c.className).includes('log-line')), false);
 
     await chips()[2].dispatch('click');
@@ -870,15 +870,16 @@ registerOrderedTests(
     const delCall = calls.find((c) => c.urlPath === '/api/targets/delete');
     assert.ok(delCall?.body?.clientId);
 
-    assert.ok(hooks?.createTwoClickControl);
-    const btnA = makeElement('button', 'btn-a');
-    const lblA = makeElement('span', 'lbl-a');
+    assert.ok(hooks?.armManager && hooks?.registerTwoClickControl);
+    const btnA = makeElement({ tagName: 'button', id: 'btn-a' });
+    const lblA = makeElement({ tagName: 'span', id: 'lbl-a' });
     lblA.textContent = 'StopA';
-    const btnB = makeElement('button', 'btn-b');
-    const lblB = makeElement('span', 'lbl-b');
+    const btnB = makeElement({ tagName: 'button', id: 'btn-b' });
+    const lblB = makeElement({ tagName: 'span', id: 'lbl-b' });
     lblB.textContent = 'StopB';
 
-    const ctrlA = hooks.createTwoClickControl({
+    const ctrlA = hooks.registerTwoClickControl({
+      id: 'a',
       btn: btnA,
       labelEl: lblA,
       idleLabel: 'StopA',
@@ -886,7 +887,8 @@ registerOrderedTests(
       idleAria: 'Stop A',
       armedAria: 'Confirm A',
     });
-    const ctrlB = hooks.createTwoClickControl({
+    const ctrlB = hooks.registerTwoClickControl({
+      id: 'b',
       btn: btnB,
       labelEl: lblB,
       idleLabel: 'StopB',
@@ -897,28 +899,34 @@ registerOrderedTests(
 
     ctrlA.handleClick('k1', () => {});
     assert.equal(ctrlA.armed, true);
+    assert.equal(btnA.classList.contains('armed'), true);
+    assert.equal(btnA.style.getPropertyValue('--agy-arm-ms'), '1500ms');
     assert.equal(lblA.textContent, 'ConfirmA');
     assert.equal(ctrlB.armed, false);
     assert.equal(lblB.textContent, 'StopB');
 
     ctrlB.handleClick('k2', () => {});
     assert.equal(ctrlA.armed, false);
+    assert.equal(btnA.classList.contains('armed'), false);
     assert.equal(lblA.textContent, 'StopA');
     assert.equal(ctrlB.armed, true);
+    assert.equal(btnB.classList.contains('armed'), true);
     assert.equal(lblB.textContent, 'ConfirmB');
 
     hooks.disarmAllTwoClick();
     assert.equal(ctrlA.armed, false);
     assert.equal(ctrlB.armed, false);
+    assert.equal(btnB.classList.contains('armed'), false);
     assert.equal(lblB.textContent, 'StopB');
 
     // Empty-key disarm cancels the pending arm timer cleanly
     let emptyDisarmed = 0;
     let emptyConfirmed = 0;
-    const btnEmpty = makeElement('button', 'btn-empty');
-    const lblEmpty = makeElement('span', 'lbl-empty');
+    const btnEmpty = makeElement({ tagName: 'button', id: 'btn-empty' });
+    const lblEmpty = makeElement({ tagName: 'span', id: 'lbl-empty' });
     lblEmpty.textContent = 'StopE';
-    const ctrlEmpty = hooks.createTwoClickControl({
+    const ctrlEmpty = hooks.registerTwoClickControl({
+      id: 'empty',
       btn: btnEmpty,
       labelEl: lblEmpty,
       idleLabel: 'StopE',
@@ -929,7 +937,7 @@ registerOrderedTests(
         emptyDisarmed += 1;
       },
     });
-    ctrlEmpty.arm('', () => {
+    ctrlEmpty.handleClick('', () => {
       emptyConfirmed += 1;
     });
     assert.equal(ctrlEmpty.armed, true);
@@ -942,7 +950,6 @@ registerOrderedTests(
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(emptyDisarmed, 1);
     assert.equal(emptyConfirmed, 0);
-    ctrlEmpty.destroy();
   } finally {
     cleanup();
   }
@@ -951,7 +958,6 @@ registerOrderedTests(
     {
       name: 'Phase 3: incremental filterMatchCount/filterTotalPool, MAX_CLIENT_LINES eviction, scrolledUnreadCount, and applyAttachedSnapshot',
       fn: async () => {
-  const appJsCode = readFileSync(join(REPO_ROOT, 'sidecars', 'monitor', 'app.js'), 'utf-8');
   const key = 'rfc2217://192.168.56.40:3030';
   const targets = [
     {
@@ -995,7 +1001,7 @@ registerOrderedTests(
   };
 
   try {
-    runApp(appJsCode);
+    runApp();
     await new Promise((r) => setTimeout(r, 20));
     assert.ok(hooks?.state && hooks?.enqueueLines && hooks?.applyAttachedSnapshot);
 
@@ -1179,7 +1185,7 @@ registerOrderedTests(
 
   const { getEl, runApp, cleanup } = createAppSandbox({ fetchImpl: mockFetch });
   try {
-    runApp('');
+    runApp();
     await new Promise((r) => setTimeout(r, 30));
     await getEl('btn-attach').dispatch('click');
     await new Promise((r) => setTimeout(r, 40));

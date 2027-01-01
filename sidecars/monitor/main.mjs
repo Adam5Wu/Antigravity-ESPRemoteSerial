@@ -16,14 +16,6 @@ import { registerUiApi } from './uiApi.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-export async function createSidecarApp(options = {}) {
-  return constructSidecarApp({
-    SidecarApp: options.SidecarApp || null,
-    webPort: options.webPort,
-    uiToken: options.uiToken,
-  });
-}
-
 export async function startSidecar(options = {}) {
   const ResponseCtor = options.Response || (await loadSidecarSdk()).Response;
   const stateStore = options.stateStore || createStateStore(options.stateFile);
@@ -31,7 +23,12 @@ export async function startSidecar(options = {}) {
 
   let server = null;
   const lifecycle = createBootstrapApp({
-    createApp: () => createSidecarApp(options),
+    createApp: () =>
+      constructSidecarApp({
+        SidecarApp: options.SidecarApp || null,
+        webPort: options.webPort,
+        uiToken: options.uiToken,
+      }),
     registerRoutes: (app) => {
       registerUiApi(app, {
         webRoot: __dirname,

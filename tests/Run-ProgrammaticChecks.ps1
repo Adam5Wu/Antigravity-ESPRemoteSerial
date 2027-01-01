@@ -9,7 +9,6 @@ param(
     [string[]]$Only = @(),
 
     [Parameter(Mandatory = $false)]
-    [Alias('Serial')]
     [switch]$Sequential,
 
     [Parameter(Mandatory = $false)]
@@ -53,16 +52,24 @@ if (-not [System.IO.File]::Exists($runnerCorePath)) {
 }
 . $runnerCorePath
 
+$resolveSerialPythonPath = Join-Path $PSScriptRoot 'lib\Resolve-SerialPython.ps1'
+if (-not [System.IO.File]::Exists($resolveSerialPythonPath)) {
+    throw "Missing Resolve-SerialPython.ps1 at '$resolveSerialPythonPath'."
+}
+. $resolveSerialPythonPath
+
 $pyPathEnv = if ([string]::IsNullOrWhiteSpace($env:PYTHONPATH)) { $PSScriptRoot } else { "$PSScriptRoot;$($env:PYTHONPATH)" }
 
 $suites = @(
     [pscustomobject]@{
-        Name     = 'EncodingAndSyntax'
-        Group    = 'Static'
-        Path     = (Join-Path $PSScriptRoot 'Test-EncodingAndSyntax.ps1')
-        UsesNode = $true
-        Weight   = 40
-        CiSafe   = $true
+        Name      = 'EncodingAndSyntax'
+        Group     = 'Static'
+        Kind      = 'ps1'
+        Path      = (Join-Path $repoRoot 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1')
+        Arguments = @('-RepoRoot', $repoRoot, '-ExpectedPluginId', 'serial-monitor', '-RequirePluginManifest', '-RequireReadmeSkeleton')
+        UsesNode  = $true
+        Weight    = 40
+        CiSafe    = $true
     },
     [pscustomobject]@{
         Name     = 'Registration'
@@ -157,13 +164,8 @@ $suites = @(
 )
 
 $aliasMap = @{
-    'Python'                   = @('PythonCore', 'PythonIpcCli', 'PythonRamdisk')
-    'Sidecar'                  = @('SidecarApi', 'StreamManager', 'UiApp', 'BrowserUi', 'ScreenshotCheck')
-    'Test-RegisterPlugin'      = @('Registration')
-    'test_sidecar_api.test'    = @('SidecarApi')
-    'test_stream_manager.test' = @('StreamManager')
-    'test_ui_app.test'         = @('UiApp')
-    'test_browser_ui.test'     = @('BrowserUi')
+    'Python'  = @('PythonCore', 'PythonIpcCli', 'PythonRamdisk')
+    'Sidecar' = @('SidecarApi', 'StreamManager', 'UiApp', 'BrowserUi', 'ScreenshotCheck')
 }
 
 $prevSerialPy = [System.Environment]::GetEnvironmentVariable('SERIAL_MONITOR_PYTHON', 'Process')
@@ -201,25 +203,7 @@ try {
             $needsPyserial = (@($selectedNames | Where-Object { $_ -in @('PythonCore', 'PythonIpcCli', 'PythonRamdisk', 'SidecarApi', 'StreamManager') })).Count -gt 0
             $needsAnyPy = $needsPyserial -or ($selectedNames -contains 'EncodingAndSyntax') -or ($selectedNames -contains 'Registration')
             if ($needsAnyPy) {
-                $pioCandidates = New-Object System.Collections.Generic.List[string]
-                if (-not [string]::IsNullOrWhiteSpace($env:PLATFORMIO_CORE_DIR)) {
-                    $pioCandidates.Add((Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\python.exe'))
-                }
-                if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
-                    $pioCandidates.Add((Join-Path $env:USERPROFILE '.platformio\penv\Scripts\python.exe'))
-                    $pioCandidates.Add((Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\versions\platformio\Scripts\python.exe'))
-                    $pioCandidates.Add((Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\platformio\Scripts\python.exe'))
-                    $pioCandidates.Add((Join-Path $env:USERPROFILE 'pipx\venvs\platformio\Scripts\python.exe'))
-                }
-                if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
-                    $pioCandidates.Add((Join-Path $env:APPDATA 'uv\tools\platformio\Scripts\python.exe'))
-                }
-                $pioCandidateArr = [string[]]@($pioCandidates.ToArray())
-
-                $pyExe = Resolve-PythonToolCommand -ExtraEnvVars @('SERIAL_MONITOR_PYTHON') -ExtraCandidates $pioCandidateArr -RequireModule 'serial' -Optional
-                if ($null -eq $pyExe) {
-                    $pyExe = Resolve-PythonToolCommand -ExtraEnvVars @('SERIAL_MONITOR_PYTHON') -ExtraCandidates $pioCandidateArr
-                }
+                $pyExe = Resolve-SerialPython -PreferPySerial
                 [System.Environment]::SetEnvironmentVariable('AGY_PYTHON_PATH', $pyExe, 'Process')
                 if ([string]::IsNullOrWhiteSpace($env:SERIAL_MONITOR_PYTHON)) {
                     [System.Environment]::SetEnvironmentVariable('SERIAL_MONITOR_PYTHON', $pyExe, 'Process')

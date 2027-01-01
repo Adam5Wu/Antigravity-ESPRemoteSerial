@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import secrets
 import socket
 import threading
 import time
@@ -222,15 +223,19 @@ class SerialBrokerDaemon:
             try:
                 os.makedirs(locks_dir, exist_ok=True)
                 sweep_dead_ram_locks(locks_dir)
-                lock_path = os.path.join(locks_dir, f"{os.getpid()}-{start_ft}.json")
+                # SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]: Mirror of Antigravity-CachedRAMBuild/sidecars/manager/locks.mjs & Antigravity-PluginCommon/ps/TestRamScratch.ps1. Keep lock filename & schema in sync.
+                nonce8 = secrets.token_hex(4)
+                lock_path = os.path.join(locks_dir, f"{os.getpid()}-{start_ft}-serial-broker-{nonce8}.json")
                 lock_data = {
                     "pid": os.getpid(),
                     "startFileTimeUtc": start_ft,
+                    "nonce": nonce8,
                     "plugin": "serial-monitor",
                     "kind": "serial-broker",
                     "reason": self.target_key,
                     "startedAt": self._started_iso,
                 }
+                # END SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]
                 tmp_lock = lock_path + f".tmp.{os.getpid()}.{threading.get_ident()}"
                 try:
                     with open(tmp_lock, "w", encoding="utf-8") as fh:

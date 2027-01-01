@@ -6,8 +6,10 @@
  * - Long-polls `POST /api/stream` (receiving lines, broker state, and merged target updates)
  * - Releases its UI watch lease on Detach or tab close so brokers still idle-exit
  */
-import { apiFetch, apiPost, hideToast, observeThemeScheme, showToast } from './ui/api.js';
-import { createArmControlsRegistry } from './ui/armControls.js';
+import { apiFetch, apiPostJson } from '../../shared/ui/sidecarClient.js';
+import { observeThemeScheme } from '../../shared/ui/themeSync.js';
+import { createToastController } from '../../shared/ui/toast.js';
+import { createTwoClickButtonManager } from '../../shared/ui/twoClickArm.js';
 import { compileQuery, computeUnreadDividerSeq, createLogViewport } from './ui/logView.js';
 import { createRenderer, effectiveBrokerInfo } from './ui/render.js';
 import { normalizeSortBy, normalizeSortDir, sortTargetsList } from './ui/sort.js';
@@ -71,9 +73,8 @@ export function initMonitorApp(env = globalThis) {
     filterMatchCount: 0,
     filterTotalPool: 0,
 
-    // Drawer / toast / visibility
+    // Drawer / visibility
     drawerOpen: false,
-    toastTimer: null,
     actionBusy: false,
     pinBusy: false,
     unreadDivider: null,
@@ -96,11 +97,19 @@ export function initMonitorApp(env = globalThis) {
     state.targets = sortTargetsList(Array.isArray(list) ? list : [], state.sortBy, state.sortDir);
   }
 
-  const armRegistry = createArmControlsRegistry({
+  const toast = createToastController(() => $('toast'), {
+    defaultTtlMs: 3200,
+    defaultIsError: false,
+    dismissOnClick: true,
+    env,
+  });
+
+  const armManager = createTwoClickButtonManager({
     isBusy: () => state.actionBusy,
   });
 
-  const stopBrokerCtrl = armRegistry.createTwoClickControl({
+  const stopBrokerCtrl = armManager.register({
+    id: 'stop',
     btn: $('btn-stop'),
     labelEl: $('btn-stop-label'),
     idleLabel: 'Stop',
@@ -205,7 +214,7 @@ export function initMonitorApp(env = globalThis) {
       const controller = new AbortCtrl();
       state.pollAbort = controller;
       try {
-        const snap = await apiPost(
+        const snap = await apiPostJson(
           '/api/stream',
           {
             targetKey,
@@ -297,7 +306,7 @@ export function initMonitorApp(env = globalThis) {
     logView.renderFullViewport();
 
     try {
-      const res = await apiPost('/api/connect', { ...payload, clientId }, {}, env);
+      const res = await apiPostJson('/api/connect', { ...payload, clientId }, {}, env);
       if (state.pollEpoch !== epoch) return;
 
       state.connecting = false;
@@ -307,12 +316,12 @@ export function initMonitorApp(env = globalThis) {
       state.attached = false;
       renderHeaderAndTargets();
       logView.renderFullViewport();
-      showToast($, state, err.message || 'Failed to attach to serial broker', true, 3200, env);
+      toast.show(err.message || 'Failed to attach to serial broker', { isError: true });
     }
   }
 
   async function detachCurrentTarget({ fromAutoHide = false } = {}) {
-    armRegistry.disarmAllTwoClick();
+    armManager.disarmAll();
     const key = state.selectedKey;
     const wasAttached = state.attached;
     cancelActivePoll();
@@ -331,14 +340,14 @@ export function initMonitorApp(env = globalThis) {
     if (!fromAutoHide && !key) return;
     try {
       const body = fromAutoHide ? { clientId } : { targetKey: key, clientId };
-      const res = await apiPost('/api/detach', body, {}, env);
+      const res = await apiPostJson('/api/detach', body, {}, env);
       if (Array.isArray(res.targets)) {
         setTargets(res.targets);
       }
       renderHeaderAndTargets();
     } catch (err) {
       if (!fromAutoHide) {
-        showToast($, state, err.message || 'Detach failed', true, 3200, env);
+        toast.show(err.message || 'Detach failed', { isError: true });
       }
     }
   }
@@ -348,14 +357,14 @@ export function initMonitorApp(env = globalThis) {
     const nextPinned = forcePinned !== null ? Boolean(forcePinned) : !Boolean(target.pinned);
     const isSelected = target.targetKey === state.selectedKey;
     if (nextPinned && (target.broker?.unresponsive || target.broker?.state === 'unresponsive')) {
-      showToast($, state, 'Broker is unresponsive; click Stop to terminate and clean up', true, 3200, env);
+      toast.show('Broker is unresponsive; click Stop to terminate and clean up', { isError: true });
       return;
     }
 
     state.pinBusy = true;
     renderMonitorToolbar();
     try {
-      const res = await apiPost(
+      const res = await apiPostJson(
         '/api/pin',
         {
           targetKey: target.targetKey,
@@ -375,18 +384,14 @@ export function initMonitorApp(env = globalThis) {
         applyAttachedSnapshot(res, { resetLogs: false, epoch: state.pollEpoch });
       }
       if (!silent) {
-        showToast(
-          $,
-          state,
+        toast.show(
           nextPinned ? 'Pinned — connection stays alive across tab switches' : 'Unpinned',
-          false,
-          2000,
-          env
+          { isError: false, ttlMs: 2000 }
         );
       }
     } catch (err) {
       if (!silent) {
-        showToast($, state, err.message || 'Failed to update pin state', true, 3200, env);
+        toast.show(err.message || 'Failed to update pin state', { isError: true });
       }
     } finally {
       state.pinBusy = false;
@@ -397,7 +402,7 @@ export function initMonitorApp(env = globalThis) {
   async function handleTargetChipClick(target) {
     const switching = state.selectedKey !== target.targetKey;
     if (switching) {
-      armRegistry.disarmAllTwoClick();
+      armManager.disarmAll();
     }
     const isUnresponsive = Boolean(target?.broker?.unresponsive || target?.broker?.state === 'unresponsive');
     if (isUnresponsive) {
@@ -415,7 +420,7 @@ export function initMonitorApp(env = globalThis) {
       logView.renderFullViewport();
       if (wasAttached) {
         try {
-          const res = await apiPost('/api/detach', { clientId, keepPinned: true }, {}, env);
+          const res = await apiPostJson('/api/detach', { clientId, keepPinned: true }, {}, env);
           if (Array.isArray(res.targets)) {
             setTargets(res.targets);
           }
@@ -425,7 +430,7 @@ export function initMonitorApp(env = globalThis) {
         renderHeaderAndTargets();
         logView.renderFullViewport();
       }
-      showToast($, state, 'Broker is unresponsive; click Stop to terminate and clean up', true, 3200, env);
+      toast.show('Broker is unresponsive; click Stop to terminate and clean up', { isError: true });
       return;
     }
 
@@ -460,7 +465,7 @@ export function initMonitorApp(env = globalThis) {
   async function refreshTargets() {
     try {
       const reqSortEpoch = state.sortEpoch;
-      const data = await apiPost('/api/targets', { clientId }, {}, env);
+      const data = await apiPostJson('/api/targets', { clientId }, {}, env);
       if (reqSortEpoch === state.sortEpoch && state.sortInFlight === 0) {
         if (data.sortBy !== undefined) state.sortBy = normalizeSortBy(data.sortBy);
         if (data.sortDir !== undefined) state.sortDir = normalizeSortDir(data.sortDir);
@@ -553,7 +558,7 @@ export function initMonitorApp(env = globalThis) {
     renderHeaderAndTargets();
 
     try {
-      const res = await apiPost('/api/targets/sort', { sortBy: state.sortBy, sortDir: state.sortDir }, {}, env);
+      const res = await apiPostJson('/api/targets/sort', { sortBy: state.sortBy, sortDir: state.sortDir }, {}, env);
       if (epoch !== state.sortEpoch) return;
       state.sortBy = normalizeSortBy(res.sortBy);
       state.sortDir = normalizeSortDir(res.sortDir);
@@ -561,7 +566,7 @@ export function initMonitorApp(env = globalThis) {
       renderHeaderAndTargets();
     } catch (err) {
       if (epoch !== state.sortEpoch) return;
-      showToast($, state, err.message || 'Failed to update sort order', true, 3200, env);
+      toast.show(err.message || 'Failed to update sort order', { isError: true });
       refreshTargets();
     } finally {
       state.sortInFlight = Math.max(0, state.sortInFlight - 1);
@@ -575,7 +580,7 @@ export function initMonitorApp(env = globalThis) {
     state.actionBusy = true;
     renderMonitorToolbar();
     try {
-      const res = await apiPost(
+      const res = await apiPostJson(
         '/api/action',
         {
           targetKey: target.targetKey,
@@ -596,10 +601,10 @@ export function initMonitorApp(env = globalThis) {
         state.liveBroker = null;
       }
       if (successMsg) {
-        showToast($, state, successMsg, false, 2000, env);
+        toast.show(successMsg, { isError: false, ttlMs: 2000 });
       }
     } catch (err) {
-      showToast($, state, err.message || `Action '${action}' failed`, true, 3200, env);
+      toast.show(err.message || `Action '${action}' failed`, { isError: true });
     } finally {
       state.actionBusy = false;
       renderHeaderAndTargets();
@@ -607,8 +612,6 @@ export function initMonitorApp(env = globalThis) {
   }
 
   // ---------- Event Wiring ----------
-  $('toast').addEventListener('click', () => hideToast($, state, env));
-
   $('refresh-btn').addEventListener('click', () => {
     refreshTargets();
   });
@@ -681,15 +684,15 @@ export function initMonitorApp(env = globalThis) {
   $('cfg-save-btn').addEventListener('click', async () => {
     try {
       const spec = renderer.readDrawerSpec();
-      const res = await apiPost('/api/targets/save', { ...spec, clientId }, {}, env);
+      const res = await apiPostJson('/api/targets/save', { ...spec, clientId }, {}, env);
       setTargets(res.targets || state.targets);
       state.selectedKey = res.targetKey || state.selectedKey;
       renderer.closeDrawer();
       renderHeaderAndTargets();
       logView.renderFullViewport();
-      showToast($, state, 'Target saved', false, 1800, env);
+      toast.show('Target saved', { isError: false, ttlMs: 1800 });
     } catch (err) {
-      showToast($, state, err.message || 'Invalid target settings', true, 3200, env);
+      toast.show(err.message || 'Invalid target settings', { isError: true });
     }
   });
 
@@ -697,7 +700,7 @@ export function initMonitorApp(env = globalThis) {
     const prevKey = $('edit-prev-key').value.trim();
     if (!prevKey) return;
     try {
-      const res = await apiPost('/api/targets/delete', { targetKey: prevKey, clientId }, {}, env);
+      const res = await apiPostJson('/api/targets/delete', { targetKey: prevKey, clientId }, {}, env);
       setTargets(res.targets || []);
       if (state.selectedKey === prevKey && !state.targets.some((t) => t.targetKey === prevKey)) {
         cancelActivePoll();
@@ -711,9 +714,9 @@ export function initMonitorApp(env = globalThis) {
       renderer.closeDrawer();
       renderHeaderAndTargets();
       logView.renderFullViewport();
-      showToast($, state, 'Removed saved bookmark', false, 1800, env);
+      toast.show('Removed saved bookmark', { isError: false, ttlMs: 1800 });
     } catch (err) {
-      showToast($, state, err.message || 'Delete failed', true, 3200, env);
+      toast.show(err.message || 'Delete failed', { isError: true });
     }
   });
 
@@ -727,7 +730,7 @@ export function initMonitorApp(env = globalThis) {
         { resetLogsIfNewTarget: spec.prevTargetKey !== state.selectedKey }
       );
     } catch (err) {
-      showToast($, state, err.message || 'Failed to connect', true, 3200, env);
+      toast.show(err.message || 'Failed to connect', { isError: true });
     }
   });
 
@@ -841,7 +844,8 @@ export function initMonitorApp(env = globalThis) {
 
   function cleanupApp() {
     cancelActivePoll();
-    armRegistry.destroy();
+    armManager.destroy();
+    toast.destroy();
     themeObserver?.disconnect?.();
     if (state.hideDetachTimer) {
       clearT(state.hideDetachTimer);
@@ -850,10 +854,6 @@ export function initMonitorApp(env = globalThis) {
     if (state.idleDiscoveryTimer) {
       clearInt(state.idleDiscoveryTimer);
       state.idleDiscoveryTimer = null;
-    }
-    if (state.toastTimer) {
-      clearT(state.toastTimer);
-      state.toastTimer = null;
     }
   }
 
@@ -913,8 +913,9 @@ export function initMonitorApp(env = globalThis) {
 
   if (win && typeof win.__testHooks === 'function') {
     win.__testHooks({
-      createTwoClickControl: armRegistry.createTwoClickControl,
-      disarmAllTwoClick: armRegistry.disarmAllTwoClick,
+      armManager,
+      registerTwoClickControl: armManager.register,
+      disarmAllTwoClick: armManager.disarmAll,
       state,
       enqueueLines: logView.enqueueLines,
       flushPendingLines: logView.flushPendingLines,
@@ -941,6 +942,6 @@ export function initMonitorApp(env = globalThis) {
   };
 }
 
-if (typeof document !== 'undefined' && typeof window !== 'undefined' && !window.__MONITOR_APP_NO_AUTO_INIT__) {
+if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   initMonitorApp(globalThis);
 }

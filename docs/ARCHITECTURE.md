@@ -25,7 +25,7 @@ flowchart LR
 
 ### Repository & Installed Bundle Layout
 
-Source checkouts mount Antigravity-PluginCommon as a git submodule at `shared/`. The registrar script `Register-Plugin.ps1` uses `Sync-PluginBundleFiles` and `Write-RegisteredSidecarManifest` from shared PowerShell helpers to bundle plugin sources alongside the required runtime slices of shared JS, UI (`twoClickArm.js`, `sidecarClient.js`, `themeSync.js`, `themeTokens.css`), and Python packages, excluding development screenshots and Python bytecode caches. Unpacked release zips built with the shared release builder flatten those same runtime files (passing `-SharedInclude @('py/*.py')` or workflow `shared_include: 'py/*.py'` for Python helpers) so standalone installs run with zero git or submodule dependencies.
+Source checkouts mount Antigravity-PluginCommon as a git submodule at `shared/`. The registrar script `Register-Plugin.ps1` uses `Invoke-AgyPluginRegistration` from shared PowerShell helpers to bundle plugin sources alongside the required runtime slices of shared JS, UI (twoClickArm.js, toast.js, sidecarClient.js, themeSync.js, themeTokens.css, components.css), and Python packages, excluding development screenshots and Python bytecode caches. Unpacked release zips built with the shared release builder flatten those same runtime files (passing `-SharedInclude @('py/*.py')` or workflow `shared_include: 'py/*.py'` for Python helpers) so standalone installs run with zero git or submodule dependencies.
 
 ### Data Directory Resolution
 
@@ -47,16 +47,15 @@ Both the Node sidecar (`sidecars/monitor/paths.mjs`) and the Python CLI (`tools/
 
 ## Node.js Sidecar & Modular Frontend (`sidecars/monitor/`)
 
-- **Composition Root** (`main.mjs`): Uses shared sidecar bootstrap lifecycle and entrypoint guards while exposing dependency-injected `createSidecarApp` and `startSidecar` helpers for testing.
+- **Composition Root** (`main.mjs`): Uses shared sidecar bootstrap lifecycle and entrypoint guards while exposing dependency-injected `startSidecar` helpers for testing.
 - **Paths & Validation** (`paths.mjs`, `targets.mjs`): Shared sidecar data-dir resolution, async Python/pyserial discovery, endpoint normalization, and `HttpError` input validation.
 - **Broker Discovery & State** (`brokerIpc.mjs`, `stateStore.mjs`): Active broker indexing, Win32 process timestamp verification, bundled process-probe execution, atomic state persistence, and per-instance stores.
 - **Stream Sessions** (`session.mjs`, `streamManager.mjs`): Manages persistent loopback broker subscriptions, out-of-band structured state transitions, pinned-tab unread tracking, and action dispatch with timing/buffer constants defined directly in `streamManager.mjs`.
-- **HTTP API Surface** (`uiApi.mjs`): Registers static UI routes through shared `registerClassicUiRoutes` (bundling the modular frontend with `createClassicUiBundleServer`, prepending `shared/ui/themeTokens.css` into `/styles.css` with combined mtime cache-busting, and injecting the cached sidecar version) and exposes strict **POST**-only JSON endpoints (`/api/targets`, `/api/stream`, target CRUD, sort, connect, pin, detach, and action) with standardized error payloads (`{ ok: false, error, code }`). Target updates ride along inside `/api/stream` responses.
+- **HTTP API Surface** (`uiApi.mjs`): Registers static UI routes through shared `registerClassicUiRoutes` (bundling the modular frontend with `createClassicUiBundleServer`, prepending `shared/ui/themeTokens.css` and appending `shared/ui/components.css` into `/styles.css` with combined mtime cache-busting, and injecting the cached sidecar version) and exposes strict **POST**-only JSON endpoints (`/api/targets`, `/api/stream`, target CRUD, sort, connect, pin, detach, and action) with standardized error payloads (`{ ok: false, error, code }`). Target updates ride along inside `/api/stream` responses.
 - **Modular Browser UI** (`app.js` + `ui/`):
   - Source modules under `ui/` and `shared/ui/` are bundled into a single classic script served at `/app.js` for `plugin://` compatibility, with zero inline handlers.
-  - Transport and theme helpers (`ui/api.js`) wrap shared client/theme modules (`sidecarClient.js`, `themeSync.js`) alongside floating toast notifications.
+  - Transport, theme, toast, and two-click confirmation controls import `apiFetch`, `apiPostJson`, `observeThemeScheme`, `createToastController`, and `createTwoClickButtonManager` directly from shared UI helpers (`sidecarClient.js`, `themeSync.js`, `toast.js`, `twoClickArm.js`).
   - Deterministic client-side sorter (`ui/sort.js`) handles IPv4 octet ordering, natural host collation, and nicknames.
-  - Two-click destructive control registry (`ui/armControls.js`) delegates arm/confirm timers to `TwoClickArmController` in `shared/ui/twoClickArm.js`.
   - Log viewport (`ui/logView.js`) and header/drawer renderer (`ui/render.js`) manage bounded log buffers, incremental filter counters, pinned unread badges, and configuration forms, coordinated by `app.js` without periodic background polling while attached.
 
 ---

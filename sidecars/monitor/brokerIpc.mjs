@@ -14,7 +14,10 @@ import {
 } from './paths.mjs';
 import { DEFAULT_BAUD, canonicalTargetKey } from './targets.mjs';
 
-const RAM_LOCK_FILE_RE = /[\\/]plugins[\\/]serial-monitor[\\/]\.locks[\\/]\d+-\d+\.json$/i;
+// SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]: Mirror of Antigravity-CachedRAMBuild/sidecars/manager/locks.mjs & Antigravity-PluginCommon/ps/TestRamScratch.ps1. Keep lock filename & schema in sync.
+const RAM_LOCK_FILE_RE =
+  /[\\/]plugins[\\/]serial-monitor[\\/]\.locks[\\/]\d+-\d+-serial-broker-[0-9a-f]{8}\.json$/i;
+// END SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]
 
 function normalizeStartFt(val) {
   return val !== undefined && val !== null ? String(val).trim() : '';

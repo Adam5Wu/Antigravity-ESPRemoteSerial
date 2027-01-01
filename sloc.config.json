@@ -21,7 +21,7 @@
     {
       "name": "Registration, Lint, CI & Test Orchestration",
       "implementation": ["Register-Plugin.ps1", "eslint.config.mjs", ".github/workflows/*.yml"],
-      "tests": ["tests/Run-ProgrammaticChecks.ps1", "tests/Test-Registration.ps1", "tests/Test-EncodingAndSyntax.ps1"]
+      "tests": ["tests/Run-ProgrammaticChecks.ps1", "tests/Test-Registration.ps1", "tests/lib/Resolve-SerialPython.ps1"]
     }
   ]
 }

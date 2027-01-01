@@ -3,6 +3,7 @@ import http.server
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -1442,9 +1443,9 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
         ram_plugin_root = os.path.join(ram_drive, "plugins", "serial-monitor")
         locks_dir = os.path.join(ram_plugin_root, ".locks")
         os.makedirs(locks_dir, exist_ok=True)
-        stale_lock = os.path.join(locks_dir, "999999-111111.json")
+        stale_lock = os.path.join(locks_dir, "999999-111111-serial-broker-00112233.json")
         with open(stale_lock, "w", encoding="utf-8") as fh:
-            json.dump({"pid": 999999, "startFileTimeUtc": "111111"}, fh)
+            json.dump({"pid": 999999, "startFileTimeUtc": "111111", "kind": "serial-broker", "nonce": "00112233"}, fh)
         ram_log = os.path.join(ram_plugin_root, "logs", "test.log")
 
         proc = None
@@ -1473,7 +1474,11 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
 
             expected_ft = win32_proc.get_process_start_filetime_utc(mon["pid"])
             lock_files = os.listdir(locks_dir)
-            self.assertEqual(lock_files, [f"{mon['pid']}-{expected_ft}.json"])
+            self.assertEqual(len(lock_files), 1)
+            self.assertRegex(
+                lock_files[0],
+                rf"^{mon['pid']}-{re.escape(expected_ft)}-serial-broker-[0-9a-f]{{8}}\.json$",
+            )
             with open(os.path.join(locks_dir, lock_files[0]), encoding="utf-8") as fh:
                 lock_obj = json.load(fh)
             self.assertEqual(lock_obj["pid"], mon["pid"])
@@ -1481,6 +1486,11 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
             self.assertEqual(lock_obj["plugin"], "serial-monitor")
             self.assertEqual(lock_obj["kind"], "serial-broker")
             self.assertEqual(lock_obj["reason"], key)
+            self.assertRegex(lock_obj["nonce"], r"^[0-9a-f]{8}$")
+            self.assertEqual(
+                lock_files[0],
+                f"{mon['pid']}-{expected_ft}-serial-broker-{lock_obj['nonce']}.json",
+            )
 
             with socket.create_connection((mon["ctrl_host"], int(mon["ctrl_port"])), timeout=3.0) as s:
                 s.sendall(b'{"cmd":"subscribe","tail_lines":0,"client_pid":1,"label":"test"}\n')
@@ -1791,10 +1801,11 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
         p_bool_pid = _w("bool_pid.json", json.dumps({"pid": True, "startFileTimeUtc": "111111"}))
         p_int_ft = _w("int_ft.json", json.dumps({"pid": 999999, "startFileTimeUtc": 111111}))
         p_non_dict = _w("list.json", "[1, 2, 3]")
-        p_live_corrupt = _w(f"{os.getpid()}-{live_ft}.json", "{corrupt")
+        p_live_corrupt = _w(f"{os.getpid()}-{live_ft}-serial-broker-deadbeef.json", "{corrupt")
         p_live_bom = _w("live_bom.json", json.dumps({"pid": os.getpid(), "startFileTimeUtc": live_ft}), encoding="utf-8-sig")
-        p_dead_corrupt = _w("999999-111111.json", "{corrupt")
-        p_dead_missing = _w("999998-222222.json", json.dumps({"pid": True}))
+        p_dead_corrupt = _w("999999-111111-serial-broker-cafebabe.json", "{corrupt")
+        p_dead_missing = _w("999998-222222-serial-broker-feedface.json", json.dumps({"pid": True}))
+        p_legacy_corrupt = _w("999999-111111.json", "{corrupt")
         p_dead_bom = _w("dead_bom.json", json.dumps({"pid": 999997, "startFileTimeUtc": "333333"}), encoding="utf-8-sig")
         p_tmp = _w("x.json.tmp.1", "temp")
 
@@ -1810,6 +1821,7 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
             p_non_dict,
             p_live_corrupt,
             p_live_bom,
+            p_legacy_corrupt,
             p_tmp,
         ):
             self.assertTrue(os.path.isfile(preserved), f"Expected preserved lock file: {preserved}")
@@ -1863,7 +1875,13 @@ class SerialMonitorRamdiskTests(_SerialMonitorTestBase):
         self.assertFalse(ramdisk.remove_ram_lock_if_owned(legacy_path, 1234, "555555"))
         self.assertTrue(os.path.isfile(legacy_path))
 
-        matching_lock = os.path.join(locks_dir, "1234-555555.json")
+        legacy_in_locks = os.path.join(locks_dir, "1234-555555.json")
+        with open(legacy_in_locks, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 1234, "startFileTimeUtc": "555555"}, fh)
+        self.assertFalse(ramdisk.remove_ram_lock_if_owned(legacy_in_locks, 1234, "555555"))
+        self.assertTrue(os.path.isfile(legacy_in_locks))
+
+        matching_lock = os.path.join(locks_dir, "1234-555555-serial-broker-aabbccdd.json")
         self.assertFalse(ramdisk.remove_ram_lock_if_owned(matching_lock, 1234, "555555"))
 
         with open(matching_lock, "w", encoding="utf-8") as fh:

@@ -16,7 +16,7 @@ This document describes the trust boundaries, authentication guarantees, process
 
 ## Process Ownership & Port Safety
 
-- **PID Reuse Protection**: Broker state files (mon_*.json), upload leases (upload_*.lock), and RAMDisk lock entries (`<pid>-<startFileTimeUtc>.json`) record both OS PID and Win32 GetProcessTimes creation timestamps (`tools/_serial_monitor/win32_proc.py`). Sweeps verify exact `{ pid, startFileTimeUtc }` ownership (`remove_state_file_if_owned`, `remove_ram_lock_if_owned`) before unlinking files or signaling termination.
+- **PID Reuse Protection**: Broker state files (mon_*.json), upload leases (upload_*.lock), and RAMDisk lock entries (<pid>-<startFileTimeUtc>-serial-broker-<nonce8>.json) record both OS PID and Win32 GetProcessTimes creation timestamps (`tools/_serial_monitor/win32_proc.py`). Sweeps verify exact `{ pid, startFileTimeUtc }` ownership (`remove_state_file_if_owned`, `remove_ram_lock_if_owned`) before unlinking files or signaling termination.
 - **Upload Contention Prevention**: `pio_hub4com_rfc2217.py` acquires an exclusive `UploadPortLease` before invoking esptool and exits immediately with code 2 if port handoff fails, preventing corrupted concurrent access to single-client com2tcp-rfc2217 servers.
 
 ## Cached RAM Build Consumer Isolation

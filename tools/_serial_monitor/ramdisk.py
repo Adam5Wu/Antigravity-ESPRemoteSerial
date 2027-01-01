@@ -25,10 +25,12 @@ from antigravity_common.data_dir import (  # noqa: E402
 
 from .win32_proc import _parse_valid_pid, is_verified_process_alive  # noqa: E402
 
+# SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]: Mirror of Antigravity-CachedRAMBuild/sidecars/manager/locks.mjs & Antigravity-PluginCommon/ps/TestRamScratch.ps1. Keep lock filename & schema in sync.
 RAM_LOCK_PATH_RE = re.compile(
-    r"[\\/]plugins[\\/]serial-monitor[\\/]\.locks[\\/](\d+)-(\d+)\.json$",
-    re.IGNORECASE,
+    r"[\\/]plugins[\\/]serial-monitor[\\/]\.locks[\\/](\d+)-(\d+)-serial-broker-[0-9a-f]{8}\.json$",
+    re.IGNORECASE | re.ASCII,
 )
+# END SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]
 
 
 def _default_drive_root(letter: str) -> str:
@@ -141,7 +143,13 @@ def sweep_dead_ram_locks(locks_dir: str) -> None:
                 if isinstance(raw_ft, str) and re.fullmatch(r"[0-9]+", raw_ft):
                     start_ft = raw_ft
         if pid is None or start_ft is None:
-            m = re.fullmatch(r"([0-9]+)-([0-9]+)\.json", fname)
+            # SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]: Mirror of Antigravity-CachedRAMBuild/sidecars/manager/locks.mjs & Antigravity-PluginCommon/ps/TestRamScratch.ps1. Keep lock filename & schema in sync.
+            m = re.fullmatch(
+                r"(\d+)-(\d+)-serial-broker-[0-9a-f]{8}\.json$",
+                fname,
+                re.IGNORECASE | re.ASCII,
+            )
+            # END SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]
             if m:
                 cand_pid = _parse_valid_pid(m.group(1))
                 if cand_pid is not None:
