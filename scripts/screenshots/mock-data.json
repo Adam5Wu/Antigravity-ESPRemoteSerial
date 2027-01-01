@@ -1,6 +1,10 @@
 {
   "selectedTargetKey": "rfc2217://192.168.1.50:3030",
   "filterQuery": "/boot mode:|sta ip:/i",
+  "unreadDivider": {
+    "count": 8,
+    "startSeq": 7
+  },
   "targets": [
     {
       "host": "192.168.1.50",
@@ -8,6 +12,7 @@
       "baud": 74880,
       "nickname": "Bench ESP01",
       "active": true,
+      "pinned": true,
       "broker": {
         "pid": 18412,
         "state": "streaming",
@@ -24,6 +29,7 @@
       "baud": 74880,
       "nickname": "Kitchen Plug",
       "active": true,
+      "unreadCount": 12,
       "broker": {
         "pid": 18436,
         "state": "paused",

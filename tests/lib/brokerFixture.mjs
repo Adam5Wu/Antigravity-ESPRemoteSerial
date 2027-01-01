@@ -61,13 +61,28 @@ export function createFakeStreamManager({
   const actions = [];
   const waiters = new Set();
   const brokerMap = new Map();
+  let mockSelectedKey = null;
+  let mockUnreadDivider = null;
 
   if (mockData) {
     lines = Array.isArray(mockData.lines) ? mockData.lines.map((l) => ({ ...l })) : [];
     seq = lines.length > 0 ? lines[lines.length - 1].seq : 0;
+    mockSelectedKey = mockData.selectedTargetKey ? normalizeTargetInput({ portUrl: mockData.selectedTargetKey }).targetKey : null;
+    if (mockData.unreadDivider && Number(mockData.unreadDivider.count) > 0) {
+      mockUnreadDivider = {
+        count: Math.floor(Number(mockData.unreadDivider.count)),
+        startSeq: mockData.unreadDivider.startSeq != null ? Number(mockData.unreadDivider.startSeq) : null,
+      };
+    }
     for (const t of mockData.targets || []) {
-      if (!t.active || !t.broker) continue;
       const norm = normalizeTargetInput(t);
+      if (t.pinned) {
+        pinnedKeys.add(norm.targetKey);
+      }
+      if (t.active && Number(t.unreadCount) > 0) {
+        unreadCounts.set(norm.targetKey, Math.floor(Number(t.unreadCount)));
+      }
+      if (!t.active || !t.broker) continue;
       const b = t.broker;
       brokerMap.set(norm.targetKey, {
         pid: b.pid,
@@ -169,7 +184,12 @@ export function createFakeStreamManager({
       if (mockData) {
         attachedKey = targetKey;
         notify();
-        return { ...makeSnapshot(targetKey, 0), unreadCount: 0 };
+        const divider = targetKey === mockSelectedKey && mockUnreadDivider ? mockUnreadDivider : null;
+        return {
+          ...makeSnapshot(targetKey, 0),
+          unreadCount: divider ? divider.count : 0,
+          ...(divider && divider.startSeq != null ? { unreadStartSeq: divider.startSeq } : {}),
+        };
       }
       const prevUnread = unreadCounts.get(targetKey) || 0;
       unreadCounts.set(targetKey, 0);

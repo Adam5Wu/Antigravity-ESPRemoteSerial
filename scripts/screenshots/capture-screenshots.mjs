@@ -131,6 +131,26 @@ async function main() {
         const lineCount = await page.evaluate(() => document.querySelectorAll('#log-viewport .log-line').length);
         assert.ok(lineCount > 10, `Expected > 10 log lines, got ${lineCount}`);
 
+        const expectedPinnedCount = (mockData.targets || []).filter((t) => t.pinned).length;
+        if (expectedPinnedCount > 0) {
+          const pinnedCount = await page.evaluate(() => document.querySelectorAll('#target-strip .target-chip.pinned').length);
+          assert.equal(pinnedCount, expectedPinnedCount);
+        }
+
+        const expectedUnreadCount = (mockData.targets || []).filter((t) => t.active && Number(t.unreadCount) > 0).length;
+        if (expectedUnreadCount > 0) {
+          const unreadPillCount = await page.evaluate(() => document.querySelectorAll('#target-strip .chip-unread-pill').length);
+          assert.equal(unreadPillCount, expectedUnreadCount);
+        }
+
+        if (mockData.unreadDivider && Number(mockData.unreadDivider.count) > 0) {
+          const dividerVisible = await page.isVisible('#log-viewport .unread-divider');
+          assert.equal(dividerVisible, true);
+          const dividerLabel = await page.getText('#log-viewport .unread-divider-label');
+          const expectedCount = Math.floor(Number(mockData.unreadDivider.count));
+          assert.equal(dividerLabel, `${expectedCount} new message${expectedCount === 1 ? '' : 's'}`);
+        }
+
         await page.assertNoHorizontalOverflow();
       },
     });
