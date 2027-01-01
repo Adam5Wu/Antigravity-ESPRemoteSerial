@@ -734,7 +734,6 @@ html, body {
 }
 
 .ctrl-btn.ctrl-stop:hover:not(:disabled):not(.armed) {
-  border-color: color-mix(in srgb, var(--agy-error) 55%, var(--agy-border));
   background: color-mix(in srgb, var(--agy-error) 10%, transparent);
   color: var(--agy-error);
 }
