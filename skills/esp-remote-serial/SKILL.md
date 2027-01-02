@@ -23,7 +23,7 @@ Surface a clickable pill in chat to open or toggle the **Serial Monitor** panel:
 
 ### Resolve Saved Target Bookmarks & Nicknames
 
-Sidecar state resolves under `ANTIGRAVITY_APP_DATA_DIR` (falling back to `$HOME\.gemini\antigravity` when unset) or a non-foreign `ANTIGRAVITY_EXECUTABLE_DATA_DIR` (paths targeting other plugins are ignored):
+Sidecar state resolves under `ANTIGRAVITY_APP_DATA_DIR` (falling back to `$HOME\.gemini\antigravity` when unset) or `ANTIGRAVITY_EXECUTABLE_DATA_DIR` (honored unless it points to another plugin's `sidecar_data` directory):
 
 ```text
 <ANTIGRAVITY_APP_DATA_DIR>\sidecar_data\serial-monitor\monitor\data\state.json
@@ -53,7 +53,7 @@ Resolve `<plugin-root>` from the active Antigravity plugins directory (`$HOME\.g
 
 ESP8266 ROM boot logs and RTOS SDK output default to 74880 baud. Always go through the broker CLI (`tools\serial_monitor.py`):
 
-- Shared single-port owner fans output over loopback to multiple conversations and the UI sidecar, keeps IPC/locks in the resolved runtime dir, routes logs to RAMDisk when Antigravity-CachedRAMBuild (`CACHED_RAM_BUILD_DATA_DIR`) is active and idle with automatic failover to disk logs, and exits cleanly when Antigravity closes or after idle timeout.
+- Shared single-port owner fans output over loopback to multiple conversations and the UI sidecar, keeps IPC/locks in the resolved runtime dir, routes logs to RAMDisk when Antigravity-CachedRAMBuild is active and idle with automatic failover to disk logs, and exits cleanly when Antigravity closes or after idle timeout.
 - Start `watch` first as a background daemon (`IsDaemon = true`, `WaitMsBeforeAsync = 500`, `toolSummary = "Serial monitor (<host>:<port>)"`), or use `ensure` for detached monitoring.
 - Use `mark` / `tail --since-mark`, `reboot --capture`, `status`, `pause`, `resume`, and `stop` as documented in [README](../../README.md#usage).
 

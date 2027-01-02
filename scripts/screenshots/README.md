@@ -6,7 +6,7 @@ Deterministic dark and light panel screenshots for the Serial Monitor side pane 
 
 Run the capture script from the repository root using the shared mock sidecar loader to regenerate both PNG assets at 2x scale:
 
-```bash
+```powershell
 node --import=./shared/test/mockSidecarLoader.mjs scripts/screenshots/capture-screenshots.mjs
 ```
 
@@ -14,9 +14,9 @@ Pass `--theme dark` or `--theme light` to render a single theme, `--scale` to ov
 
 ## Dry-Run Verification
 
-Use check mode during automated testing to launch the panel, attach to the seeded stream, apply the filter query, validate DOM assertions, and verify PNG buffers in memory without writing files:
+Use check mode (wired into the `ScreenshotCheck` test suite) during automated testing to launch the panel, attach to the seeded stream, apply the filter query, validate DOM assertions, and verify PNG buffers in memory without writing files:
 
-```bash
+```powershell
 node --import=./shared/test/mockSidecarLoader.mjs scripts/screenshots/capture-screenshots.mjs --check
 ```
 

@@ -43,7 +43,7 @@ Available suites and aliases in [tests/Run-ProgrammaticChecks.ps1](tests/Run-Pro
 | `SidecarApi`, `StreamManager`, `UiApp` | `Sidecar` | Node sidecar HTTP API, stream session manager, and fake-DOM UI checks |
 | `BrowserUi`, `ScreenshotCheck` | `Sidecar` | Headless Chromium UI verification and zero-mutation dark/light screenshot dry-run |
 
-Common runner flags: `-Only <suites>`, `-Order <shuffle|reverse|canonical>`, `-OrderSeed <int>`, `-NoRamTemp`, `-AlwaysClean`, `-MaxWorkers <int>` (or `AGY_TEST_MAX_WORKERS`), `-QuietPass`, `-JsonReport <path>`, `-Sequential` (failure triage only), and `-CiOnly` (reserved for GitHub Actions). Test-only environment overrides include `ORIG_ESPTOOL_PATH` (fallback path for standalone esptool wrapper tests when PlatformIO packages are absent) and `ANTIGRAVITY_TEST_BROWSER` (Chromium or Edge binary override). Run linters locally when needed via `shared/test/Invoke-PluginLint.ps1 -HasPython`.
+Common runner flags: `-Only <suites>`, `-Order <shuffle|reverse|canonical>`, `-OrderSeed <int>`, `-NoRamTemp`, `-AlwaysClean`, `-MaxWorkers <int>` (or `AGY_TEST_MAX_WORKERS`), `-QuietPass`, `-JsonReport <path>`, `-Sequential` (failure triage only), and `-CiOnly` (reserved for GitHub Actions). Test-only environment overrides include `ORIG_ESPTOOL_PATH` (fallback path for standalone esptool wrapper tests when PlatformIO packages are absent), `CACHED_RAM_BUILD_DATA_DIR` (redirects Cached RAM Build state lookups during RAMDisk tests), and `ANTIGRAVITY_TEST_BROWSER` (Chromium or Edge binary override). Run linters locally when needed via `shared/test/Invoke-PluginLint.ps1 -HasPython`.
 
 ## Screenshots & Docs Hygiene
 

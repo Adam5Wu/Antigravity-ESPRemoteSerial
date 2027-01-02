@@ -13,15 +13,15 @@ Measured directly from repository source, test, and documentation files via Upda
 
 | Category | Files | SLoC (with comments) | SLoC (without comments) | Lines | Words |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Implementation | 27 | 7947 | 7765 | — | — |
-| Tests | 11 | 7043 | 6919 | — | — |
-| Documentation | 8 | — | — | 513 | 5479 |
+| Implementation | 27 | 7937 | 7755 | — | — |
+| Tests | 11 | 7081 | 6957 | — | — |
+| Documentation | 8 | — | — | 509 | 5184 |
 
 ## Per-Feature Breakdown
 
 | Feature / Module | Implementation Files | Implementation SLoC (with comments) | Tests Files | Tests SLoC (with comments) |
 | :--- | ---: | ---: | ---: | ---: |
-| Python Serial Broker, CLI & RFC2217 Flasher | 9 | 2523 | 1 | 2159 |
-| Node.js Sidecar Monitor & Stream Manager | 8 | 2358 | 3 | 2403 |
-| Sidecar Web UI & Screenshots | 6 | 2901 | 4 | 1796 |
-| Registration, Lint, CI & Test Orchestration | 4 | 165 | 3 | 685 |
+| Python Serial Broker, CLI & RFC2217 Flasher | 9 | 2521 | 1 | 2159 |
+| Node.js Sidecar Monitor & Stream Manager | 8 | 2350 | 3 | 2423 |
+| Sidecar Web UI & Screenshots | 6 | 2901 | 4 | 1813 |
+| Registration, Lint, CI & Test Orchestration | 4 | 165 | 3 | 686 |

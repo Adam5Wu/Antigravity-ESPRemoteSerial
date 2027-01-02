@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     By default, copies a complete, self-contained plugin bundle (manifest, license,
-    optional README/CHANGELOG, docs/*.md, assets/logo.svg, Python tools, skill,
+    optional README/CHANGELOG, docs/*.md, assets/* including panel screenshots, Python tools, skill,
     sidecar monitor/UI, and required shared runtime helpers) into the target plugin root,
     prunes stale bundle files and __pycache__ artifacts, and atomically writes
     `sidecars\monitor\sidecar.json` (UTF-8 without BOM) from source metadata.
@@ -46,6 +46,8 @@ $linkRequiredRelPaths = @(
     'plugin.json',
     'LICENSE',
     'assets\logo.svg',
+    'assets\panel-dark.png',
+    'assets\panel-light.png',
     'skills\esp-remote-serial\SKILL.md',
     'tools\serial_monitor.py',
     'tools\pio_hub4com_rfc2217.py',
@@ -102,8 +104,6 @@ if (-not $LinkSource) {
 }
 
 $forbiddenRelPaths = @(
-    'assets\panel-dark.png',
-    'assets\panel-light.png',
     'shared\.git',
     'shared\test',
     'shared\tests'

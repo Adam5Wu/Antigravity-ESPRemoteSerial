@@ -96,7 +96,7 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $foreignDir 'plugin.json'))) '-Force must allow installing into non-empty non-serial-monitor dir'
     }
 
-    Register-TestCase -Name '2. Copy mode bundles required/optional/globs, excludes PNGs, and writes atomic sidecar.json' -Body {
+    Register-TestCase -Name '2. Copy mode bundles required/optional/globs, ships PNGs, and writes atomic sidecar.json' -Body {
         $copyDir = Join-Path $testRoot 'copy_bundle'
         & $registerScript -PluginRoot $copyDir | Out-Null
 
@@ -142,9 +142,9 @@ try {
         & $docsCheckScript -RepoRoot $copyDir -CheckRelativeLinksOnly -Quiet
         Assert-Equal $LASTEXITCODE 0 'Copy-mode bundle failed relative link check'
 
-        # PNG screenshots must be excluded
-        Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir 'assets\panel-dark.png'))) 'assets\panel-dark.png must be excluded'
-        Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir 'assets\panel-light.png'))) 'assets\panel-light.png must be excluded'
+        # PNG screenshots must be bundled
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir 'assets\panel-dark.png'))) 'assets\panel-dark.png must be bundled'
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir 'assets\panel-light.png'))) 'assets\panel-light.png must be bundled'
 
         # Zero __pycache__ / *.pyc artifacts may ever be copied
         $pycItems = @(Get-ChildItem -LiteralPath $copyDir -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq '__pycache__' -or $_.Name -like '*.pyc' })
@@ -250,17 +250,16 @@ try {
         Assert-True ($null -eq $sidecarAfter.env.PSObject.Properties['SERIAL_MONITOR_SCRIPT']) 'Switching back to copy mode must omit SERIAL_MONITOR_SCRIPT'
     }
 
-    Register-TestCase -Name '4. Stale files, PNGs, __pycache__/*.pyc, and bottom-up empty subdirs are pruned' -Body {
+    Register-TestCase -Name '4. Stale files, unused PNGs, __pycache__/*.pyc, and bottom-up empty subdirs are pruned' -Body {
         $pruneDir = Join-Path $testRoot 'prune_target'
         & $registerScript -PluginRoot $pruneDir | Out-Null
 
-        # Seed stale files, stale PNGs, __pycache__/*.pyc, and nested empty/stale dirs
+        # Seed stale files, stale unused PNG, __pycache__/*.pyc, and nested empty/stale dirs
         $emptyPycache = Join-Path $pruneDir 'tools\__pycache__'
         $pkgPycache = Join-Path $pruneDir 'tools\_serial_monitor\__pycache__'
         $nestedStaleTools = Join-Path $pruneDir 'tools\stale_nested\deeper_empty'
         $staleToolFile = Join-Path $pruneDir 'tools\obsolete.py'
-        $stalePngDark = Join-Path $pruneDir 'assets\panel-dark.png'
-        $stalePngLight = Join-Path $pruneDir 'assets\panel-light.png'
+        $stalePngUnused = Join-Path $pruneDir 'assets\stale-unused.png'
         $staleAssetsSub = Join-Path $pruneDir 'assets\old_theme'
         $staleDoc = Join-Path $pruneDir 'docs\OBSOLETE.md'
         $staleSkillFile = Join-Path $pruneDir 'skills\esp-remote-serial\old_note.txt'
@@ -274,8 +273,7 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $emptyPycache 'stale.pyc'), 'pyc', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $pkgPycache 'cli.cpython-313.pyc'), 'pyc', $utf8NoBom)
         [System.IO.File]::WriteAllText($staleToolFile, '# obsolete', $utf8NoBom)
-        [System.IO.File]::WriteAllText($stalePngDark, 'png', $utf8NoBom)
-        [System.IO.File]::WriteAllText($stalePngLight, 'png', $utf8NoBom)
+        [System.IO.File]::WriteAllText($stalePngUnused, 'png', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $staleAssetsSub 'stale.svg'), '<svg/>', $utf8NoBom)
         [System.IO.Directory]::CreateDirectory((Join-Path $pruneDir 'docs')) | Out-Null
         [System.IO.File]::WriteAllText($staleDoc, '# old', $utf8NoBom)
@@ -290,8 +288,9 @@ try {
         Assert-True (-not [System.IO.Directory]::Exists($pkgPycache)) 'tools\_serial_monitor\__pycache__\ (and *.pyc inside) must be pruned'
         Assert-True (-not [System.IO.Directory]::Exists((Join-Path $pruneDir 'tools\stale_nested'))) 'Nested stale dirs in tools/ must be pruned bottom-up'
         Assert-True (-not [System.IO.File]::Exists($staleToolFile)) 'Stale file in tools/ must be pruned'
-        Assert-True (-not [System.IO.File]::Exists($stalePngDark)) 'Stale assets\panel-dark.png must be pruned'
-        Assert-True (-not [System.IO.File]::Exists($stalePngLight)) 'Stale assets\panel-light.png must be pruned'
+        Assert-True (-not [System.IO.File]::Exists($stalePngUnused)) 'Stale assets\stale-unused.png must be pruned'
+        Assert-True ([System.IO.File]::Exists((Join-Path $pruneDir 'assets\panel-dark.png'))) 'Shipped assets\panel-dark.png must remain'
+        Assert-True ([System.IO.File]::Exists((Join-Path $pruneDir 'assets\panel-light.png'))) 'Shipped assets\panel-light.png must remain'
         Assert-True (-not [System.IO.Directory]::Exists($staleAssetsSub)) 'Stale subdir in assets/ must be pruned'
         Assert-True (-not [System.IO.File]::Exists($staleDoc)) 'Stale doc in docs/ must be pruned'
         Assert-True (-not [System.IO.File]::Exists($staleSkillFile)) 'Stale file in skills/ must be pruned'
@@ -367,6 +366,8 @@ try {
             'README.md',
             'docs\ARCHITECTURE.md',
             'assets\logo.svg',
+            'assets\panel-dark.png',
+            'assets\panel-light.png',
             'tools\_serial_monitor\__init__.py',
             'tools\_serial_monitor\cli.py',
             'sidecars\monitor\paths.mjs',
@@ -384,8 +385,6 @@ try {
         )) {
             Assert-True ([System.IO.File]::Exists((Join-Path $mockDest $expected))) "Mock bundle missing '$expected'"
         }
-        Assert-True (-not [System.IO.File]::Exists((Join-Path $mockDest 'assets\panel-dark.png'))) 'Mock bundle must exclude panel-dark.png'
-        Assert-True (-not [System.IO.File]::Exists((Join-Path $mockDest 'assets\panel-light.png'))) 'Mock bundle must exclude panel-light.png'
 
         $mockSidecarCfg = ([System.IO.File]::ReadAllText((Join-Path $mockDest 'sidecars\monitor\sidecar.json'), $utf8Strict)) | ConvertFrom-Json
         Assert-True (-not [string]::IsNullOrWhiteSpace([string]$mockSidecarCfg.env.SERIAL_MONITOR_SYNCED_AT)) 'Register-Plugin.ps1 must stamp SERIAL_MONITOR_SYNCED_AT on mock sidecar.json'
@@ -416,6 +415,8 @@ try {
         $smokeDir = Join-Path $testRoot 'release_smoke'
 
         $requiredStandalone = @(
+            'assets\panel-dark.png',
+            'assets\panel-light.png',
             'shared\js\sidecarBootstrap.mjs',
             'shared\js\dataDir.mjs',
             'shared\js\fsAtomic.mjs',
